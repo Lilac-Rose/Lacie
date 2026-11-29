@@ -12,14 +12,14 @@ sources, in this order of priority:
    is empty. API questions are checked against everything posted before
    so the same one isn't repeated.
 
-The daily loop runs every minute and posts once POST_TIME_UTC has passed
-and nothing has been posted for today's date yet. If the bot was offline
-at post time, it catches up as soon as it's back. If the API is down, it
-keeps retrying each minute.
+The daily loop runs every minute and posts during the POST_WINDOW_MINUTES
+after POST_TIME_UTC, once per date. If the API is down it keeps retrying
+inside that window. Outside the window it never posts, so a restart late
+in the day won't send a surprise question.
 """
 
 import time
-from datetime import datetime, timezone, time as dtime
+from datetime import datetime, timedelta, timezone, time as dtime
 from pathlib import Path
 from typing import Optional
 
@@ -42,6 +42,7 @@ logger = get_logger(__name__)
 QOTD_CHANNEL_ID = 1019668552179003453
 REVIEW_CHANNEL_ID = 1576713430897922129   # Where member submissions wait for staff review
 POST_TIME_UTC = dtime(hour=12, minute=0)  # Daily post time (UTC)
+POST_WINDOW_MINUTES = 60                  # Minutes after post time it may still post (retries, restarts)
 PING_ROLE_ID = 1019666215481905234        # Role pinged with each question
 MAX_PENDING_PER_USER = 5                  # Submissions a member can have awaiting review
 MAX_QUESTION_LENGTH = 300
@@ -272,7 +273,8 @@ class QOTD(commands.GroupCog, name="qotd"):
     @tasks.loop(minutes=1)
     async def daily_post(self):
         now = datetime.now(timezone.utc)
-        if now.time() < POST_TIME_UTC:
+        post_at = now.replace(hour=POST_TIME_UTC.hour, minute=POST_TIME_UTC.minute, second=0, microsecond=0)
+        if not (post_at <= now < post_at + timedelta(minutes=POST_WINDOW_MINUTES)):
             return
         async with self.db.execute("SELECT 1 FROM posts WHERE post_date = ?", (now.strftime("%Y-%m-%d"),)) as cur:
             if await cur.fetchone():
