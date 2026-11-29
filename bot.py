@@ -43,6 +43,7 @@ COG_FOLDERS = [
     "arg",
     "mail",
     "anniversary",
+    "qotd",
 ]
 
 # --- Bot setup ---
