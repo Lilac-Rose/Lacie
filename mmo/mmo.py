@@ -1768,10 +1768,15 @@ class MMO(commands.GroupCog, name="mmo"):
             if join is None:
                 # Faction standings: member count + total XP
                 stats = {
-                    r["faction_id"]: {"n": r["n"], "xp": r["total_xp"]}
+                    r["faction_id"]: {"n": r["n"], "xp": r["total_xp"] or 0}
                     for r in conn.execute(
-                        "SELECT faction_id, COUNT(*) AS n, SUM(total_xp) AS total_xp "
-                        "FROM players WHERE faction_id IS NOT NULL GROUP BY faction_id"
+                        "SELECT p.faction_id, COUNT(*) AS n, "
+                        "COALESCE(SUM(ps.xp_sum), 0) AS total_xp "
+                        "FROM players p "
+                        "LEFT JOIN (SELECT user_id, SUM(xp) AS xp_sum FROM player_skills GROUP BY user_id) ps "
+                        "ON p.user_id = ps.user_id "
+                        "WHERE p.faction_id IS NOT NULL "
+                        "GROUP BY p.faction_id"
                     ).fetchall()
                 }
                 # Determine leading faction by total XP
