@@ -1,0 +1,2398 @@
+"""
+mmo.py — Main cog. Slash commands for the idle MMO.
+
+Commands:
+  /mmo start <name>         Create a character
+  /mmo status               View your character and current activity
+  /mmo train <skill> <action>  Set your idle activity
+  /mmo collect              Collect offline progress
+  /mmo stop                 Stop current activity
+  /mmo skills               View all skill levels
+  /mmo inventory            View carried items
+"""
+
+import json
+import random
+from datetime import datetime, timezone, timedelta
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+
+from utils.logger import get_logger
+from .database import get_db, init_db
+from .skills import SKILLS, SKILL_NAMES, STARTING_XP, OFFLINE_CAP_HOURS, COMBAT_SKILLS, ENDURANCE_XP_RATIO, level_from_xp, xp_for_level, xp_to_next_level
+from .items import ITEMS
+from .activities import ACTIVITIES, BY_SKILL
+from .factions import FACTIONS, get_xp_rate
+from .origins import ORIGINS, Origin
+from .sprites import portrait_sprite, attach_thumbnail
+from .flavor import get_flavor
+from .recipes import RECIPES, BY_SKILL as RECIPES_BY_SKILL
+
+logger = get_logger(__name__)
+
+
+MMO_COLOR = discord.Color.from_str("#8B6FAE")  # Soft purple
+
+MARKET_MAX_LISTINGS = 6  # Max active listings per player at once
+MARKET_BLOCKLIST = {"gold"}  # Items that cannot be listed on the market
+
+_MARKET_CATEGORY_EMOJI = {
+    "weapon":   "⚔️",
+    "armour":   "🛡️",
+    "material": "⚒️",
+    "food":     "🍖",
+    "tool":     "🔧",
+    "misc":     "📦",
+}
+_MARKET_CATEGORY_LABEL = {
+    "weapon":   "Weapons",
+    "armour":   "Armour",
+    "material": "Materials",
+    "food":     "Food",
+    "tool":     "Tools",
+    "misc":     "Miscellaneous",
+}
+_MARKET_CATEGORY_ORDER = ("weapon", "armour", "material", "food", "tool", "misc")
+
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _get_player(conn, user_id: str):
+    return conn.execute("SELECT * FROM players WHERE user_id = ?", (user_id,)).fetchone()
+
+
+def _get_skills(conn, user_id: str) -> dict[str, int]:
+    rows = conn.execute("SELECT skill, xp FROM player_skills WHERE user_id = ?", (user_id,)).fetchall()
+    return {r["skill"]: r["xp"] for r in rows}
+
+
+def _get_activity(conn, user_id: str):
+    return conn.execute("SELECT * FROM activity WHERE user_id = ?", (user_id,)).fetchone()
+
+
+def _add_xp(conn, user_id: str, skill: str, amount: int):
+    """Add XP to a skill, inserting the row if it doesn't exist yet."""
+    conn.execute("""
+        INSERT INTO player_skills (user_id, skill, xp) VALUES (?, ?, ?)
+        ON CONFLICT(user_id, skill) DO UPDATE SET xp = xp + excluded.xp
+    """, (user_id, skill, amount))
+
+
+def _add_item(conn, user_id: str, item_id: str, qty: int):
+    conn.execute("""
+        INSERT INTO inventory (user_id, item_id, quantity) VALUES (?, ?, ?)
+        ON CONFLICT(user_id, item_id) DO UPDATE SET quantity = quantity + excluded.quantity
+    """, (user_id, item_id, qty))
+
+
+def _skill_bar(xp: int, width: int = 10) -> str:
+    """A simple text progress bar showing progress toward the next level."""
+    level = level_from_xp(xp)
+    if level >= 99:
+        return "█" * width
+    needed = xp_for_level(level + 1) - xp_for_level(level)
+    progress = xp - xp_for_level(level)
+    filled = int((progress / needed) * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def _calculate_rewards(act_row, faction_id: str | None = None, conn=None) -> tuple[int, dict[str, int], dict[str, int], float]:
+    """
+    Return (xp_gained, loot_dict, consumed_dict, effective_hours).
+    Progress is capped at OFFLINE_CAP_HOURS. If the activity consumes materials,
+    output is further capped by what's available in inventory.
+    """
+    act = ACTIVITIES[act_row["action"]]
+    started = datetime.fromisoformat(act_row["started_at"]).replace(tzinfo=timezone.utc)
+    hours = min((utcnow() - started).total_seconds() / 3600, OFFLINE_CAP_HOURS)
+
+    if hours <= 0:
+        return 0, {}, {}, 0.0
+
+    # Cap hours by available materials for processing activities
+    if act.consumes and conn is not None:
+        uid = act_row["user_id"]
+        for item_id, qty_per_hour in act.consumes:
+            inv = conn.execute(
+                "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?", (uid, item_id)
+            ).fetchone()
+            available = inv["quantity"] if inv else 0
+            hours = min(hours, available / qty_per_hour if qty_per_hour > 0 else hours)
+        hours = max(0.0, hours)
+
+    if hours <= 0:
+        return 0, {}, {}, 0.0
+
+    rate = get_xp_rate(faction_id, act_row["skill"])
+    xp = int(act.xp_per_hour * hours * rate)
+
+    loot: dict[str, int] = {}
+    for drop in act.loot_table:
+        qty = int(hours * random.uniform(drop.min_qty, drop.max_qty) * drop.chance)
+        if qty > 0:
+            loot[drop.item_id] = loot.get(drop.item_id, 0) + qty
+
+    consumed: dict[str, int] = {}
+    for item_id, qty_per_hour in act.consumes:
+        qty = int(hours * qty_per_hour)
+        if qty > 0:
+            consumed[item_id] = qty
+
+    return xp, loot, consumed, hours
+
+
+def _time_str(hours: float) -> str:
+    total_minutes = int(hours * 60)
+    h, m = divmod(total_minutes, 60)
+    if h and m:
+        return f"{h}h {m}m"
+    if h:
+        return f"{h}h"
+    return f"{m}m"
+
+
+# ── Character creation UI ────────────────────────────────────────────────────
+
+class _OriginSelectView(discord.ui.View):
+    """Step 2: choose an origin after filling out the creation modal."""
+
+    def __init__(self, name: str, appearance: str, backstory: str):
+        super().__init__(timeout=300)
+        self.name = name
+        self.appearance = appearance
+        self.backstory = backstory
+        self.add_item(_OriginSelect(name, appearance, backstory))
+
+
+class _OriginSelect(discord.ui.Select):
+    def __init__(self, name: str, appearance: str, backstory: str):
+        self.char_name = name
+        self.appearance = appearance
+        self.backstory = backstory
+        options = [
+            discord.SelectOption(
+                label=o.name,
+                value=o.id,
+                description=o.tagline[:100],
+                emoji=o.emoji,
+            )
+            for o in ORIGINS.values()
+        ]
+        super().__init__(placeholder="Choose your origin…", options=options, min_values=1, max_values=1)
+
+    async def callback(self, interaction: discord.Interaction):
+        origin_id = self.values[0]
+        origin = ORIGINS[origin_id]
+        uid = str(interaction.user.id)
+
+        conn = get_db()
+        try:
+            if _get_player(conn, uid):
+                await interaction.response.send_message(
+                    "You already have a character.", ephemeral=True
+                )
+                return
+
+            conn.execute(
+                "INSERT INTO players (user_id, name, origin_id, appearance, backstory) VALUES (?, ?, ?, ?, ?)",
+                (uid, self.char_name, origin_id, self.appearance or None, self.backstory or None),
+            )
+            for skill in SKILLS:
+                conn.execute(
+                    "INSERT INTO player_skills (user_id, skill, xp) VALUES (?, ?, ?)",
+                    (uid, skill, STARTING_XP.get(skill, 0)),
+                )
+            # Grant starting items from origin
+            for si in origin.starting_items:
+                _add_item(conn, uid, si.item_id, si.quantity)
+            if origin.starting_gold > 0:
+                _add_item(conn, uid, "gold", origin.starting_gold)
+
+            conn.commit()
+        finally:
+            conn.close()
+
+        embed = discord.Embed(
+            title=self.char_name,
+            description=origin.description,
+            color=MMO_COLOR,
+        )
+        embed.add_field(name="Origin", value=f"{origin.emoji} {origin.name}", inline=True)
+        embed.add_field(name="Starting gold", value=str(origin.starting_gold), inline=True)
+
+        item_lines = []
+        for si in origin.starting_items:
+            item = ITEMS.get(si.item_id)
+            item_lines.append(f"{item.name if item else si.item_id} ×{si.quantity}")
+        if item_lines:
+            embed.add_field(name="Starting items", value="\n".join(item_lines), inline=False)
+
+        if self.appearance:
+            embed.add_field(name="Appearance", value=self.appearance, inline=False)
+        if self.backstory:
+            embed.add_field(name="Backstory", value=self.backstory, inline=False)
+
+        embed.set_footer(text="Use /mmo train to start your first activity, then /mmo faction to choose a side.")
+
+        # Portrait art — None for now, slot is ready
+        portrait = portrait_sprite(origin.portrait or "")
+        files = [portrait] if portrait else []
+
+        await interaction.response.edit_message(
+            content=None,
+            embed=embed,
+            view=None,
+            attachments=files,
+        )
+
+
+class _CharacterCreationModal(discord.ui.Modal, title="Create Your Character"):
+    char_name = discord.ui.TextInput(
+        label="Character Name",
+        placeholder="What are you called?",
+        min_length=2,
+        max_length=24,
+    )
+    appearance = discord.ui.TextInput(
+        label="Appearance",
+        style=discord.TextStyle.paragraph,
+        placeholder="Describe how your character looks. (optional)",
+        required=False,
+        max_length=300,
+    )
+    backstory = discord.ui.TextInput(
+        label="Backstory",
+        style=discord.TextStyle.paragraph,
+        placeholder="A little about where you come from. (optional)",
+        required=False,
+        max_length=500,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        name = self.char_name.value.strip()
+        appearance = self.appearance.value.strip()
+        backstory = self.backstory.value.strip()
+
+        # Build the origin selection embed
+        embed = discord.Embed(
+            title=f"Welcome, {name}.",
+            description="Before you begin — where do you come from?",
+            color=MMO_COLOR,
+        )
+        for origin in ORIGINS.values():
+            embed.add_field(
+                name=f"{origin.emoji} {origin.name}",
+                value=f"*{origin.tagline}*\n{origin.description}",
+                inline=False,
+            )
+
+        view = _OriginSelectView(name, appearance, backstory)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+# ── Town event definitions ────────────────────────────────────────────────────
+
+_EVENT_DEFS = [
+    {
+        "type": "veil_surge",
+        "name": "The Veil Surges",
+        "emoji": "🌀",
+        "description": (
+            "Something moves through the boundary between here and wherever things like this come from. "
+            "The settlement's spellcasters are needed at the outer wards before it reaches the walls."
+        ),
+        "duration_hours": 3,
+        "reward_skill": "spellcraft",
+        "reward_xp": 400,
+        "reward_gold": 15,
+        "town_condition_delta": -5.0,
+        "town_xp": 150,
+    },
+    {
+        "type": "bandit_column",
+        "name": "Bandit Column",
+        "emoji": "⚔️",
+        "description": (
+            "A column of armed bandits has been spotted on the road east of the settlement. "
+            "Anyone who can hold a weapon is needed at the barricades."
+        ),
+        "duration_hours": 2,
+        "reward_skill": "swordplay",
+        "reward_xp": 350,
+        "reward_gold": 25,
+        "town_condition_delta": -8.0,
+        "town_xp": 100,
+    },
+    {
+        "type": "trade_caravan",
+        "name": "Trade Caravan",
+        "emoji": "🧭",
+        "description": (
+            "A merchant caravan has arrived from the south. "
+            "They're offering favourable rates to anyone who helps move goods and negotiate contracts."
+        ),
+        "duration_hours": 4,
+        "reward_skill": "commerce",
+        "reward_xp": 300,
+        "reward_gold": 40,
+        "town_condition_delta": 3.0,
+        "town_xp": 200,
+    },
+    {
+        "type": "forge_rush",
+        "name": "Forge Rush",
+        "emoji": "🔥",
+        "description": (
+            "The settlement's iron and coal reserves are running low with a hard winter coming. "
+            "The forge master is calling anyone with an ounce of smithing skill."
+        ),
+        "duration_hours": 4,
+        "reward_skill": "smithing",
+        "reward_xp": 350,
+        "reward_gold": 20,
+        "town_condition_delta": 5.0,
+        "town_xp": 180,
+    },
+    {
+        "type": "harvest_call",
+        "name": "Harvest Call",
+        "emoji": "🌾",
+        "description": (
+            "Rain is coming and the fields aren't cleared. "
+            "Every able hand is needed in the forest and fields before the weather turns."
+        ),
+        "duration_hours": 5,
+        "reward_skill": "foraging",
+        "reward_xp": 300,
+        "reward_gold": 10,
+        "town_condition_delta": 8.0,
+        "town_xp": 250,
+    },
+    {
+        "type": "scouting_run",
+        "name": "Scouting Run",
+        "emoji": "🗺️",
+        "description": (
+            "The settlement needs reliable maps of the surrounding terrain. "
+            "Experienced scouts are asked to range out and report back before dark."
+        ),
+        "duration_hours": 6,
+        "reward_skill": "expedition",
+        "reward_xp": 400,
+        "reward_gold": 20,
+        "town_condition_delta": 2.0,
+        "town_xp": 300,
+    },
+]
+
+
+# ── Town event join button ─────────────────────────────────────────────────────
+
+class JoinEventView(discord.ui.View):
+    """Persistent join button for town events. Re-registered on bot startup."""
+
+    def __init__(self, event_id: int):
+        super().__init__(timeout=None)
+        self.event_id = event_id
+        btn = discord.ui.Button(
+            label="Join",
+            style=discord.ButtonStyle.green,
+            custom_id=f"vw_join_{event_id}",
+        )
+        btn.callback = self._join_callback
+        self.add_item(btn)
+
+    async def _join_callback(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message(
+                    "You need a character to participate. Use `/mmo start`.", ephemeral=True
+                )
+                return
+
+            event = conn.execute(
+                "SELECT * FROM town_events WHERE id = ? AND resolved = 0", (self.event_id,)
+            ).fetchone()
+            if not event:
+                await interaction.response.send_message(
+                    "This event has already concluded.", ephemeral=True
+                )
+                return
+
+            already = conn.execute(
+                "SELECT 1 FROM town_event_participants WHERE event_id = ? AND user_id = ?",
+                (self.event_id, uid),
+            ).fetchone()
+            if already:
+                await interaction.response.send_message(
+                    "You've already joined this event.", ephemeral=True
+                )
+                return
+
+            conn.execute(
+                "INSERT INTO town_event_participants (event_id, user_id, contribution) VALUES (?, ?, 1)",
+                (self.event_id, uid),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        await interaction.response.send_message(
+            "You're in. Rewards will be distributed when the event concludes.", ephemeral=True
+        )
+
+
+# ── Guide topic definitions ───────────────────────────────────────────────────
+
+_GUIDE_TOPICS: list[dict] = [
+    {
+        "id": "start",
+        "label": "Getting Started",
+        "emoji": "📖",
+        "title": "Getting Started",
+        "body": (
+            "**1. Create your character**\n"
+            "`/mmo start` — fill in a name, appearance, and backstory, then pick an Origin.\n"
+            "Origins give different starting items and flavour:\n"
+            "• **Wanderer** — balanced, modest starting gear\n"
+            "• **Scholar** — small XP bonuses\n"
+            "• **Outcast** — scrappy, with extra gold\n\n"
+            "**2. Choose a faction**\n"
+            "`/mmo faction join <name>` — factions give a **1.2× XP bonus** to their linked skills.\n"
+            "• ⚔️ **Thornwall** — Swordplay, Guard, Endurance\n"
+            "• 📖 **Ashveil** — Smithing, Alchemy, Lore\n"
+            "• 🧭 **Dustroad** — Foraging, Prospecting, Angling, Commerce\n\n"
+            "**3. Start training**\n"
+            "`/mmo train <skill> <activity>` — set your character working.\n"
+            "Time passes offline. Come back and use `/mmo collect` to bank your progress."
+        ),
+    },
+    {
+        "id": "training",
+        "label": "Training & Collecting",
+        "emoji": "⏱️",
+        "title": "Training & Collecting",
+        "body": (
+            "**Starting an activity**\n"
+            "`/mmo train <skill> <activity>` — pick a skill and an unlocked activity.\n"
+            "Only one activity runs at a time. Higher-level activities unlock as your skill grows.\n\n"
+            "**Collecting offline progress**\n"
+            "`/mmo collect` — banks up to **12 hours** of XP and loot.\n"
+            "After collecting, the activity restarts automatically.\n\n"
+            "**Stopping early**\n"
+            "`/mmo stop` — ends your current activity and collects partial progress.\n\n"
+            "**Checking in**\n"
+            "`/mmo status` — see your character, current activity, and time elapsed.\n"
+            "`/mmo skills` — see all your skill levels at once."
+        ),
+    },
+    {
+        "id": "gathering",
+        "label": "Gathering Skills",
+        "emoji": "🌲",
+        "title": "Gathering Skills",
+        "body": (
+            "Gathering skills produce raw materials for processing and trade.\n\n"
+            "🌲 **Foraging** — chop trees for logs (scrub → magic)\n"
+            "⛏️ **Prospecting** — mine ore: copper, tin, iron, coal, gold, mithril, adamant, rune\n"
+            "🎣 **Angling** — catch fish: shrimp, trout, salmon, tuna, lobster, swordfish, shark\n"
+            "🏹 **Trapping** — hunt creatures for bones and big bones\n\n"
+            "Raw materials can be sold on the market or used in processing activities.\n"
+            "Bones and big bones are used to train **Devotion**."
+        ),
+    },
+    {
+        "id": "processing",
+        "label": "Processing Skills",
+        "emoji": "🔥",
+        "title": "Processing Skills",
+        "body": (
+            "Processing skills turn raw materials into finished goods. They **consume items** as they run.\n\n"
+            "🍳 **Alchemy** — cook raw fish into food _(heals HP in combat events)_\n"
+            "• e.g. `/mmo train alchemy cook_shrimp` consumes raw shrimp each hour\n\n"
+            "⚒️ **Smithing** — two stages:\n"
+            "• **Smelting**: ore → bars _(consumes ore, needs coal for steel+)_\n"
+            "• **Crafting**: bars → weapons and armour via `/mmo craft`\n"
+            "  e.g. `/mmo craft bronze_sword` uses 1 bronze bar\n\n"
+            "Make sure your inventory has enough materials before you start — the activity "
+            "stops early if it runs out."
+        ),
+    },
+    {
+        "id": "combat",
+        "label": "Combat Skills",
+        "emoji": "⚔️",
+        "title": "Combat Skills",
+        "body": (
+            "Combat activities run idle like gathering, dropping gold and bones.\n\n"
+            "⚔️ **Swordplay** — offensive combat. Trains on creatures from Marsh Slimes (lv 1) to Greater Fiends (lv 70).\n"
+            "🛡️ **Guard** — defensive combat. Same creature areas, trains defence instead.\n"
+            "🙏 **Devotion** — prayer. Trains at shrines by consuming bones.\n"
+            "  • Settlement Shrine (lv 1) — uses regular bones\n"
+            "  • Forest Altar (lv 20) & High Altar (lv 50) — use big bones\n\n"
+            "_Marksmanship and Spellcraft unlock in a future update._\n\n"
+            "**Gear matters** — equip better weapons and armour to prepare for future raids.\n"
+            "`/mmo gear` — see your equipped slots and total bonuses."
+        ),
+    },
+    {
+        "id": "crafting",
+        "label": "Crafting & Equipment",
+        "emoji": "🛡️",
+        "title": "Crafting & Equipment",
+        "body": (
+            "**Crafting gear** with `/mmo craft <recipe>`\n"
+            "Requires bars from Smithing. Recipes by tier:\n"
+            "• Bronze (lv 1) → Iron (lv 15) → Steel (lv 30) → Mithril (lv 50) → Adamant (lv 70) → Rune (lv 85)\n"
+            "Each tier has: sword, helm, platebody, platelegs, shield.\n\n"
+            "**Equipping gear**\n"
+            "`/mmo equip <item>` — equip a weapon or armour piece from your inventory.\n"
+            "`/mmo unequip <slot>` — take it off.\n"
+            "`/mmo gear` — view all equipped slots and total stat bonuses.\n\n"
+            "Higher-tier gear requires **Swordplay** (weapons) or **Guard** (armour) levels to wear."
+        ),
+    },
+    {
+        "id": "market",
+        "label": "Market",
+        "emoji": "💰",
+        "title": "Market",
+        "body": (
+            "Players trade items for gold using the market.\n\n"
+            "`/mmo market listings` — browse all active listings, grouped by category.\n"
+            "`/mmo market listings <item>` — filter to one item, sorted cheapest first.\n"
+            "`/mmo market buy <id>` — buy from a listing.\n"
+            "`/mmo market sell <item> <qty> <price>` — list one of your items.\n"
+            "`/mmo market mine` — view your active listings and remaining slots.\n"
+            "`/mmo market delist <id>` — cancel a listing and get the items back.\n\n"
+            "**Limits:** each player has **6 listing slots**.\n"
+            "Gold itself cannot be listed."
+        ),
+    },
+]
+
+_GUIDE_BY_ID = {t["id"]: t for t in _GUIDE_TOPICS}
+
+
+def _guide_embed(topic: dict) -> discord.Embed:
+    embed = discord.Embed(
+        title=f"{topic['emoji']} {topic['title']}",
+        description=topic["body"],
+        color=MMO_COLOR,
+    )
+    embed.set_footer(text="Veilwatch Guide — use the menu to switch topics")
+    return embed
+
+
+class _GuideSelect(discord.ui.Select):
+    def __init__(self):
+        options = [
+            discord.SelectOption(
+                label=t["label"],
+                value=t["id"],
+                emoji=t["emoji"],
+            )
+            for t in _GUIDE_TOPICS
+        ]
+        super().__init__(placeholder="Choose a topic…", options=options, min_values=1, max_values=1)
+
+    async def callback(self, interaction: discord.Interaction):
+        topic = _GUIDE_BY_ID.get(self.values[0])
+        if topic:
+            await interaction.response.edit_message(embed=_guide_embed(topic), view=self.view)
+        else:
+            await interaction.response.defer()
+
+
+class GuideView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=300)
+        self.add_item(_GuideSelect())
+
+
+# ── Cog ──────────────────────────────────────────────────────────────────────
+
+class MMO(commands.GroupCog, name="mmo"):
+    """Idle MMO commands."""
+
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+
+    async def cog_load(self):
+        init_db()
+        # Re-register persistent views for any unresolved events
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                "SELECT id FROM town_events WHERE resolved = 0"
+            ).fetchall()
+            for row in rows:
+                self.bot.add_view(JoinEventView(row["id"]))
+        finally:
+            conn.close()
+        self.event_task.start()
+        logger.info("MMO cog loaded.")
+
+    def cog_unload(self):
+        self.event_task.cancel()
+
+    # ── /mmo start ───────────────────────────────────────────────────────────
+
+    @app_commands.command(name="start", description="Create your character.")
+    async def start(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            if _get_player(conn, uid):
+                await interaction.response.send_message(
+                    "You already have a character. Use `/mmo status` to check on them.",
+                    ephemeral=True,
+                )
+                return
+        finally:
+            conn.close()
+
+        await interaction.response.send_modal(_CharacterCreationModal())
+
+    # ── /mmo status ──────────────────────────────────────────────────────────
+
+    @app_commands.command(name="status", description="View your character and current activity.")
+    async def status(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet. Use `/mmo start` to make one.", ephemeral=True)
+                return
+
+            skills = _get_skills(conn, uid)
+            act_row = _get_activity(conn, uid)
+        finally:
+            conn.close()
+
+        origin = ORIGINS.get(player["origin_id"] or "")
+        faction = FACTIONS.get(player["faction_id"] or "")
+
+        embed = discord.Embed(
+            title=player["name"],
+            description=player["appearance"] or None,
+            color=faction.color if faction else MMO_COLOR,
+        )
+        embed.set_author(
+            name=interaction.user.display_name,
+            icon_url=interaction.user.display_avatar.url,
+        )
+
+        if origin:
+            embed.add_field(name="Origin", value=f"{origin.emoji} {origin.name}", inline=True)
+        if faction:
+            embed.add_field(name="Faction", value=f"{faction.emoji} {faction.name}", inline=True)
+        if origin or faction:
+            embed.add_field(name="\u200b", value="\u200b", inline=True)
+
+        # Combat level (average of combat skills)
+        combat_xp = [skills.get(s, 0) for s in COMBAT_SKILLS]
+        combat_level = sum(level_from_xp(x) for x in combat_xp) // len(COMBAT_SKILLS)
+        hp_level = level_from_xp(skills.get("endurance", 0))
+
+        embed.add_field(name="Combat Level", value=str(combat_level), inline=True)
+        embed.add_field(name="Endurance", value=str(hp_level), inline=True)
+        embed.add_field(name="\u200b", value="\u200b", inline=True)
+
+        # Current activity
+        if act_row:
+            act = ACTIVITIES.get(act_row["action"])
+            started = datetime.fromisoformat(act_row["started_at"]).replace(tzinfo=timezone.utc)
+            elapsed_hours = min((utcnow() - started).total_seconds() / 3600, OFFLINE_CAP_HOURS)
+            capped = elapsed_hours >= OFFLINE_CAP_HOURS
+
+            status_line = f"**{act.name}** ({SKILLS[act_row['skill']].display})\n"
+            status_line += f"Running for {_time_str(elapsed_hours)}"
+            if capped:
+                status_line += " — **cap reached, collect now!**"
+            embed.add_field(name="Activity", value=status_line, inline=False)
+        else:
+            embed.add_field(name="Activity", value="Idle — use `/mmo train` to start something.", inline=False)
+
+        if player["backstory"]:
+            embed.add_field(name="Backstory", value=player["backstory"], inline=False)
+
+        await interaction.response.send_message(embed=embed)
+
+    # ── /mmo skills ──────────────────────────────────────────────────────────
+
+    @app_commands.command(name="skills", description="View all your skill levels.")
+    async def skills_cmd(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet. Use `/mmo start` to make one.", ephemeral=True)
+                return
+            skills = _get_skills(conn, uid)
+        finally:
+            conn.close()
+
+        embed = discord.Embed(title=f"{player['name']} — Skills", color=MMO_COLOR)
+
+        from .skills import CATEGORIES
+        for category in CATEGORIES:
+            lines = []
+            for skill_name, skill in SKILLS.items():
+                if skill.category != category:
+                    continue
+                xp = skills.get(skill_name, 0)
+                lvl = level_from_xp(xp)
+                bar = _skill_bar(xp, width=8)
+                lines.append(f"`{lvl:>2}` {bar} {skill.display}")
+            if lines:
+                embed.add_field(
+                    name=category.title(),
+                    value="\n".join(lines),
+                    inline=True,
+                )
+
+        await interaction.response.send_message(embed=embed)
+
+    # ── /mmo train ───────────────────────────────────────────────────────────
+
+    @app_commands.command(name="train", description="Set your character's idle activity.")
+    @app_commands.describe(skill="Which skill to train", action="What to do")
+    async def train(self, interaction: discord.Interaction, skill: str, action: str):
+        uid = str(interaction.user.id)
+
+        if skill not in SKILLS:
+            await interaction.response.send_message("Unknown skill.", ephemeral=True)
+            return
+        if action not in ACTIVITIES:
+            await interaction.response.send_message("Unknown action.", ephemeral=True)
+            return
+
+        act = ACTIVITIES[action]
+        if act.skill != skill:
+            await interaction.response.send_message(f"`{action}` doesn't train {skill}.", ephemeral=True)
+            return
+
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet. Use `/mmo start` to make one.", ephemeral=True)
+                return
+
+            skills = _get_skills(conn, uid)
+            current_level = level_from_xp(skills.get(skill, 0))
+            if current_level < act.level_req:
+                await interaction.response.send_message(
+                    f"You need level **{act.level_req}** {SKILLS[skill].display} to do that (you have {current_level}).",
+                    ephemeral=True,
+                )
+                return
+
+            # Collect any pending progress before switching
+            existing = _get_activity(conn, uid)
+            prev_summary: str | None = None
+            if existing:
+                xp, loot, consumed, hours = _calculate_rewards(existing, player["faction_id"], conn=conn)
+                if xp > 0 or loot:
+                    _apply_rewards(conn, uid, existing["skill"], xp, loot, consumed)
+                    prev_act = ACTIVITIES.get(existing["action"])
+                    prev_name = prev_act.name if prev_act else existing["action"]
+                    top_loot = sorted(loot.items(), key=lambda kv: kv[1], reverse=True)[:3]
+                    loot_str = ", ".join(
+                        f"{ITEMS[k].name if k in ITEMS else k} ×{v:,}" for k, v in top_loot
+                    )
+                    prev_summary = f"**{prev_name}** ({_time_str(hours)}): {xp:,} XP" + (f", {loot_str}" if loot_str else "")
+
+            now = utcnow().isoformat()
+            cap = (utcnow() + timedelta(hours=OFFLINE_CAP_HOURS)).isoformat()
+            conn.execute("""
+                INSERT INTO activity (user_id, skill, action, started_at, ends_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    skill = excluded.skill,
+                    action = excluded.action,
+                    started_at = excluded.started_at,
+                    ends_at = excluded.ends_at,
+                    collected = 0
+            """, (uid, skill, action, now, cap))
+            conn.commit()
+        finally:
+            conn.close()
+
+        embed = discord.Embed(
+            title=act.name,
+            description=act.description,
+            color=MMO_COLOR,
+        )
+        embed.add_field(name="Skill", value=SKILLS[skill].display, inline=True)
+        embed.add_field(name="XP/hr", value=f"{act.xp_per_hour:,.0f}", inline=True)
+        embed.add_field(name="Cap", value=f"{OFFLINE_CAP_HOURS}h", inline=True)
+
+        loot_lines = []
+        for drop in act.loot_table:
+            item = ITEMS.get(drop.item_id)
+            name = item.name if item else drop.item_id
+            loot_lines.append(f"{name}: {drop.min_qty}–{drop.max_qty}/hr")
+        if loot_lines:
+            embed.add_field(name="Loot", value="\n".join(loot_lines), inline=False)
+
+        if prev_summary:
+            embed.add_field(name="Collected from previous", value=prev_summary, inline=False)
+
+        await interaction.response.send_message(embed=embed)
+
+    @train.autocomplete("skill")
+    async def train_skill_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=s.display, value=s.name)
+            for s in SKILLS.values()
+            if current.lower() in s.display.lower() and s.name in BY_SKILL
+        ][:25]
+
+    @train.autocomplete("action")
+    async def train_action_autocomplete(self, interaction: discord.Interaction, current: str):
+        # Read whichever skill the user has typed so far
+        skill_val = interaction.namespace.skill
+        source = BY_SKILL.get(skill_val, list(ACTIVITIES.values()))
+        return [
+            app_commands.Choice(name=a.name, value=a.id)
+            for a in source
+            if current.lower() in a.name.lower()
+        ][:25]
+
+    # ── /mmo collect ─────────────────────────────────────────────────────────
+
+    @app_commands.command(name="collect", description="Collect your offline progress and loot.")
+    async def collect(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet. Use `/mmo start` to make one.", ephemeral=True)
+                return
+
+            act_row = _get_activity(conn, uid)
+            if not act_row:
+                await interaction.response.send_message("You're not doing anything. Use `/mmo train` to start.", ephemeral=True)
+                return
+
+            skills_before = _get_skills(conn, uid)
+            xp_gained, loot, consumed, hours = _calculate_rewards(act_row, player["faction_id"], conn=conn)
+
+            if hours < (1 / 60):  # Less than 1 minute
+                await interaction.response.send_message("Not enough time has passed yet.", ephemeral=True)
+                return
+
+            _apply_rewards(conn, uid, act_row["skill"], xp_gained, loot, consumed)
+
+            # Reset the activity timer
+            now = utcnow().isoformat()
+            cap = (utcnow() + timedelta(hours=OFFLINE_CAP_HOURS)).isoformat()
+            conn.execute(
+                "UPDATE activity SET started_at = ?, ends_at = ?, collected = collected + 1 WHERE user_id = ?",
+                (now, cap, uid),
+            )
+            conn.commit()
+
+            skills_after = _get_skills(conn, uid)
+            flavor = get_flavor(act_row["action"], conn)
+        finally:
+            conn.close()
+
+        act = ACTIVITIES[act_row["action"]]
+        skill = act_row["skill"]
+
+        desc = f"*{flavor}*\n\n{_time_str(hours)} of progress" if flavor else f"{_time_str(hours)} of progress"
+
+        embed = discord.Embed(
+            title=f"Collected — {act.name}",
+            description=desc,
+            color=MMO_COLOR,
+        )
+
+        # XP field with level-up detection
+        lvl_before = level_from_xp(skills_before.get(skill, 0))
+        lvl_after  = level_from_xp(skills_after.get(skill, 0))
+        xp_line = f"+{xp_gained:,} {SKILLS[skill].display} XP (level {lvl_after})"
+        if lvl_after > lvl_before:
+            xp_line += f"\n🎉 **Level up!** {lvl_before} → {lvl_after}"
+        embed.add_field(name="XP", value=xp_line, inline=False)
+
+        # HP XP if combat
+        if skill in COMBAT_SKILLS:
+            hp_xp = int(xp_gained * ENDURANCE_XP_RATIO)
+            hp_before = level_from_xp(skills_before.get("endurance", 0))
+            hp_after  = level_from_xp(skills_after.get("endurance", 0))
+            hp_line = f"+{hp_xp:,} Hitpoints XP (level {hp_after})"
+            if hp_after > hp_before:
+                hp_line += f"\n🎉 **Level up!** {hp_before} → {hp_after}"
+            embed.add_field(name="\u200b", value=hp_line, inline=False)
+
+        # Loot
+        if loot:
+            loot_lines = []
+            for item_id, qty in loot.items():
+                item = ITEMS.get(item_id)
+                name = item.name if item else item_id
+                loot_lines.append(f"+{qty:,} {name}")
+            embed.add_field(name="Loot", value="\n".join(loot_lines), inline=False)
+        else:
+            embed.add_field(name="Loot", value="Nothing this time.", inline=False)
+
+        # Consumed materials
+        if consumed:
+            consumed_lines = [
+                f"-{qty:,} {ITEMS[iid].name if iid in ITEMS else iid}"
+                for iid, qty in consumed.items()
+            ]
+            embed.add_field(name="Used", value="\n".join(consumed_lines), inline=False)
+
+        embed.set_footer(text="Activity continues. Come back in up to 12h to collect again.")
+        await interaction.response.send_message(embed=embed)
+
+    # ── /mmo stop ────────────────────────────────────────────────────────────
+
+    @app_commands.command(name="stop", description="Stop your current activity (collects progress first).")
+    async def stop(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+
+            act_row = _get_activity(conn, uid)
+            if not act_row:
+                await interaction.response.send_message("You're not doing anything.", ephemeral=True)
+                return
+
+            xp_gained, loot, consumed, hours = _calculate_rewards(act_row, player["faction_id"], conn=conn)
+            if xp_gained > 0 or loot:
+                _apply_rewards(conn, uid, act_row["skill"], xp_gained, loot, consumed)
+
+            conn.execute("DELETE FROM activity WHERE user_id = ?", (uid,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        act = ACTIVITIES[act_row["action"]]
+        msg = f"Stopped **{act.name}**."
+        if hours > 0:
+            msg += f" Collected {_time_str(hours)} of progress."
+        await interaction.response.send_message(msg)
+
+    # ── /mmo craft ───────────────────────────────────────────────────────────
+
+    @app_commands.command(name="craft", description="Craft an item from materials in your inventory.")
+    @app_commands.describe(recipe="What to craft")
+    async def craft(self, interaction: discord.Interaction, recipe: str):
+        uid = str(interaction.user.id)
+
+        recipe_def = RECIPES.get(recipe)
+        if not recipe_def:
+            await interaction.response.send_message("Unknown recipe.", ephemeral=True)
+            return
+
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+
+            skills = _get_skills(conn, uid)
+            current_level = level_from_xp(skills.get(recipe_def.skill, 0))
+            if current_level < recipe_def.level_req:
+                skill_display = SKILLS[recipe_def.skill].display if recipe_def.skill in SKILLS else recipe_def.skill
+                await interaction.response.send_message(
+                    f"You need level **{recipe_def.level_req}** {skill_display} to craft that (you have {current_level}).",
+                    ephemeral=True,
+                )
+                return
+
+            # Check all ingredients
+            for item_id, qty_needed in recipe_def.ingredients:
+                row = conn.execute(
+                    "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?", (uid, item_id)
+                ).fetchone()
+                have = row["quantity"] if row else 0
+                if have < qty_needed:
+                    item_name = ITEMS[item_id].name if item_id in ITEMS else item_id
+                    await interaction.response.send_message(
+                        f"You need {qty_needed}× {item_name} but only have {have}.", ephemeral=True
+                    )
+                    return
+
+            # Consume ingredients
+            for item_id, qty_needed in recipe_def.ingredients:
+                conn.execute(
+                    "UPDATE inventory SET quantity = quantity - ? WHERE user_id = ? AND item_id = ?",
+                    (qty_needed, uid, item_id),
+                )
+
+            # Grant output + XP
+            _add_item(conn, uid, recipe_def.output_item, recipe_def.output_qty)
+            _add_xp(conn, uid, recipe_def.skill, recipe_def.xp_reward)
+            conn.commit()
+
+            skills_after = _get_skills(conn, uid)
+        finally:
+            conn.close()
+
+        output_def = ITEMS.get(recipe_def.output_item)
+        output_name = output_def.name if output_def else recipe_def.output_item
+        skill_display = SKILLS[recipe_def.skill].display if recipe_def.skill in SKILLS else recipe_def.skill
+
+        lvl_before = level_from_xp(skills.get(recipe_def.skill, 0))
+        lvl_after  = level_from_xp(skills_after.get(recipe_def.skill, 0))
+
+        embed = discord.Embed(title=f"Crafted — {output_name}", color=MMO_COLOR)
+        embed.add_field(name="Output", value=f"{recipe_def.output_qty}× {output_name}", inline=True)
+        xp_line = f"+{recipe_def.xp_reward} {skill_display} XP (level {lvl_after})"
+        if lvl_after > lvl_before:
+            xp_line += f"\n🎉 **Level up!** {lvl_before} → {lvl_after}"
+        embed.add_field(name="XP", value=xp_line, inline=True)
+
+        ing_lines = []
+        for item_id, qty in recipe_def.ingredients:
+            ing_lines.append(f"-{qty}× {ITEMS[item_id].name if item_id in ITEMS else item_id}")
+        embed.add_field(name="Used", value="\n".join(ing_lines), inline=False)
+
+        await interaction.response.send_message(embed=embed)
+
+    @craft.autocomplete("recipe")
+    async def craft_autocomplete(self, interaction: discord.Interaction, current: str):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            skills = _get_skills(conn, uid)
+            inv = {
+                r["item_id"]: r["quantity"]
+                for r in conn.execute(
+                    "SELECT item_id, quantity FROM inventory WHERE user_id = ? AND quantity > 0", (uid,)
+                ).fetchall()
+            }
+        finally:
+            conn.close()
+
+        results = []
+        for r in RECIPES.values():
+            if current.lower() not in r.id.replace("_", " ") and current.lower() not in (ITEMS[r.output_item].name.lower() if r.output_item in ITEMS else ""):
+                continue
+            level = level_from_xp(skills.get(r.skill, 0))
+            can_craft = level >= r.level_req and all(inv.get(iid, 0) >= qty for iid, qty in r.ingredients)
+            output_name = ITEMS[r.output_item].name if r.output_item in ITEMS else r.output_item
+            ing_str = ", ".join(f"{qty}× {ITEMS[iid].name if iid in ITEMS else iid}" for iid, qty in r.ingredients)
+            label = f"{'✓' if can_craft else '✗'} {output_name} ({ing_str})"
+            results.append(app_commands.Choice(name=label[:100], value=r.id))
+
+        return results[:25]
+
+    # ── /mmo inventory ───────────────────────────────────────────────────────
+
+    @app_commands.command(name="inventory", description="View your carried items.")
+    async def inventory(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+            rows = conn.execute(
+                """SELECT item_id, quantity FROM inventory
+                   WHERE user_id = ? AND quantity > 0
+                   ORDER BY CASE WHEN item_id = 'gold' THEN 0 ELSE 1 END, item_id""",
+                (uid,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        embed = discord.Embed(title=f"{player['name']} — Inventory", color=MMO_COLOR)
+
+        if not rows:
+            embed.description = "Your inventory is empty."
+        else:
+            lines = []
+            for row in rows:
+                item = ITEMS.get(row["item_id"])
+                name = item.name if item else row["item_id"]
+                if row["item_id"] == "gold":
+                    lines.append(f"💰 **{name}**: {row['quantity']:,}")
+                else:
+                    lines.append(f"{name}: {row['quantity']:,}")
+            embed.description = "\n".join(lines)
+
+        await interaction.response.send_message(embed=embed)
+
+
+    # ── /mmo equip / unequip / gear ──────────────────────────────────────────
+
+    @app_commands.command(name="equip", description="Equip an item from your inventory.")
+    @app_commands.describe(item="Item to equip")
+    async def equip(self, interaction: discord.Interaction, item: str):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+
+            item_def = ITEMS.get(item)
+            if not item_def or not item_def.equip_slot:
+                await interaction.response.send_message("That item can't be equipped.", ephemeral=True)
+                return
+
+            inv_row = conn.execute(
+                "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?", (uid, item)
+            ).fetchone()
+            if not inv_row or inv_row["quantity"] < 1:
+                await interaction.response.send_message(
+                    f"You don't have a {item_def.name} in your inventory.", ephemeral=True
+                )
+                return
+
+            if item_def.skill_req:
+                skills = _get_skills(conn, uid)
+                for skill_name, req_level in item_def.skill_req.items():
+                    current = level_from_xp(skills.get(skill_name, 0))
+                    if current < req_level:
+                        s_display = SKILLS[skill_name].display if skill_name in SKILLS else skill_name
+                        await interaction.response.send_message(
+                            f"You need level **{req_level}** {s_display} to equip that (you have {current}).",
+                            ephemeral=True,
+                        )
+                        return
+
+            existing = conn.execute(
+                "SELECT item_id FROM equipment WHERE user_id = ? AND slot = ?",
+                (uid, item_def.equip_slot),
+            ).fetchone()
+            old_item_id = existing["item_id"] if existing else None
+
+            if old_item_id:
+                _add_item(conn, uid, old_item_id, 1)
+                conn.execute(
+                    "DELETE FROM equipment WHERE user_id = ? AND slot = ?",
+                    (uid, item_def.equip_slot),
+                )
+
+            conn.execute(
+                "UPDATE inventory SET quantity = quantity - 1 WHERE user_id = ? AND item_id = ?",
+                (uid, item),
+            )
+            conn.execute(
+                "INSERT INTO equipment (user_id, slot, item_id) VALUES (?, ?, ?)",
+                (uid, item_def.equip_slot, item),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        old_name = ITEMS[old_item_id].name if old_item_id and old_item_id in ITEMS else None
+        slot_label = item_def.equip_slot.title()
+        desc = f"**{slot_label}** slot"
+        if old_name:
+            desc += f" (replaced {old_name})"
+
+        embed = discord.Embed(title=f"Equipped — {item_def.name}", description=desc, color=MMO_COLOR)
+        s = item_def.equip_stats
+        stat_lines = []
+        if s.attack_bonus:   stat_lines.append(f"Attack +{s.attack_bonus}")
+        if s.strength_bonus: stat_lines.append(f"Strength +{s.strength_bonus}")
+        if s.defense_bonus:  stat_lines.append(f"Defense +{s.defense_bonus}")
+        if s.ranged_bonus:   stat_lines.append(f"Ranged +{s.ranged_bonus}")
+        if s.magic_bonus:    stat_lines.append(f"Magic +{s.magic_bonus}")
+        if stat_lines:
+            embed.add_field(name="Bonuses", value="  ·  ".join(stat_lines), inline=False)
+
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @equip.autocomplete("item")
+    async def equip_autocomplete(self, interaction: discord.Interaction, current: str):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                "SELECT item_id FROM inventory WHERE user_id = ? AND quantity > 0", (uid,)
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            app_commands.Choice(name=ITEMS[r["item_id"]].name, value=r["item_id"])
+            for r in rows
+            if r["item_id"] in ITEMS and ITEMS[r["item_id"]].equip_slot
+            and current.lower() in ITEMS[r["item_id"]].name.lower()
+        ][:25]
+
+    @app_commands.command(name="unequip", description="Unequip an item, returning it to your inventory.")
+    @app_commands.describe(slot="Slot to unequip")
+    async def unequip(self, interaction: discord.Interaction, slot: str):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+
+            equip_row = conn.execute(
+                "SELECT item_id FROM equipment WHERE user_id = ? AND slot = ?", (uid, slot)
+            ).fetchone()
+            if not equip_row:
+                await interaction.response.send_message(f"Nothing equipped in {slot}.", ephemeral=True)
+                return
+
+            item_id = equip_row["item_id"]
+            _add_item(conn, uid, item_id, 1)
+            conn.execute("DELETE FROM equipment WHERE user_id = ? AND slot = ?", (uid, slot))
+            conn.commit()
+        finally:
+            conn.close()
+
+        item_name = ITEMS[item_id].name if item_id in ITEMS else item_id
+        await interaction.response.send_message(
+            f"Unequipped **{item_name}** — returned to inventory.", ephemeral=True
+        )
+
+    @unequip.autocomplete("slot")
+    async def unequip_autocomplete(self, interaction: discord.Interaction, current: str):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                "SELECT slot, item_id FROM equipment WHERE user_id = ?", (uid,)
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            app_commands.Choice(
+                name=f"{r['slot'].title()} ({ITEMS[r['item_id']].name if r['item_id'] in ITEMS else r['item_id']})",
+                value=r["slot"],
+            )
+            for r in rows
+            if current.lower() in r["slot"]
+        ][:25]
+
+    @app_commands.command(name="gear", description="View your equipped items and total stat bonuses.")
+    async def gear(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+            rows = conn.execute(
+                "SELECT slot, item_id FROM equipment WHERE user_id = ? ORDER BY slot", (uid,)
+            ).fetchall()
+        finally:
+            conn.close()
+
+        embed = discord.Embed(title=f"{player['name']} — Gear", color=MMO_COLOR)
+        if not rows:
+            embed.description = "Nothing equipped."
+        else:
+            slot_lines = []
+            atk = str_b = def_b = rng = mag = 0
+            for row in rows:
+                item_def = ITEMS.get(row["item_id"])
+                name = item_def.name if item_def else row["item_id"]
+                slot_lines.append(f"**{row['slot'].title()}** — {name}")
+                if item_def:
+                    s = item_def.equip_stats
+                    atk   += s.attack_bonus
+                    str_b += s.strength_bonus
+                    def_b += s.defense_bonus
+                    rng   += s.ranged_bonus
+                    mag   += s.magic_bonus
+
+            embed.add_field(name="Slots", value="\n".join(slot_lines), inline=True)
+
+            stat_lines = []
+            if atk:   stat_lines.append(f"Attack +{atk}")
+            if str_b: stat_lines.append(f"Strength +{str_b}")
+            if def_b: stat_lines.append(f"Defense +{def_b}")
+            if rng:   stat_lines.append(f"Ranged +{rng}")
+            if mag:   stat_lines.append(f"Magic +{mag}")
+            if stat_lines:
+                embed.add_field(name="Total bonuses", value="\n".join(stat_lines), inline=True)
+
+        await interaction.response.send_message(embed=embed)
+
+    # ── /mmo flavor (staff) ──────────────────────────────────────────────────
+
+    flavor_group = app_commands.Group(
+        name="flavor",
+        description="Manage activity flavor text.",
+    )
+    flavor_group.default_member_permissions = discord.Permissions(manage_guild=True)
+
+    @flavor_group.command(name="list", description="List flavor lines for an activity.")
+    @app_commands.describe(activity="Activity ID to inspect")
+    async def flavor_list(self, interaction: discord.Interaction, activity: str):
+        from .flavor import _FLAVOR
+        conn = get_db()
+        try:
+            db_rows = conn.execute(
+                "SELECT id, text FROM activity_flavor WHERE activity_id = ? ORDER BY id",
+                (activity,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        hardcoded = _FLAVOR.get(activity, [])
+        embed = discord.Embed(title=f"Flavor — {activity}", color=MMO_COLOR)
+
+        if hardcoded:
+            embed.add_field(
+                name=f"Hardcoded ({len(hardcoded)})",
+                value="\n".join(f"• {l}" for l in hardcoded),
+                inline=False,
+            )
+        if db_rows:
+            embed.add_field(
+                name=f"Added via bot ({len(db_rows)})",
+                value="\n".join(f"`{r['id']}` {r['text']}" for r in db_rows),
+                inline=False,
+            )
+        if not hardcoded and not db_rows:
+            embed.description = "No flavor lines for this activity."
+
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @flavor_list.autocomplete("activity")
+    async def flavor_list_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=a_id, value=a_id)
+            for a_id in ACTIVITIES
+            if current.lower() in a_id.lower()
+        ][:25]
+
+    @flavor_group.command(name="add", description="Add a flavor line for an activity.")
+    @app_commands.describe(activity="Activity ID", text="The flavor line to add")
+    async def flavor_add(self, interaction: discord.Interaction, activity: str, text: str):
+        if activity not in ACTIVITIES:
+            await interaction.response.send_message(f"Unknown activity `{activity}`.", ephemeral=True)
+            return
+        if len(text) > 300:
+            await interaction.response.send_message("Text must be 300 characters or fewer.", ephemeral=True)
+            return
+
+        conn = get_db()
+        try:
+            cursor = conn.execute(
+                "INSERT INTO activity_flavor (activity_id, text, added_by) VALUES (?, ?, ?)",
+                (activity, text, str(interaction.user.id)),
+            )
+            new_id = cursor.lastrowid
+            conn.commit()
+        finally:
+            conn.close()
+
+        await interaction.response.send_message(
+            f"Added flavor line `#{new_id}` to `{activity}`.", ephemeral=True
+        )
+
+    @flavor_add.autocomplete("activity")
+    async def flavor_add_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=a_id, value=a_id)
+            for a_id in ACTIVITIES
+            if current.lower() in a_id.lower()
+        ][:25]
+
+    @flavor_group.command(name="remove", description="Remove a flavor line by its DB ID.")
+    @app_commands.describe(id="The numeric ID shown in /mmo flavor list")
+    async def flavor_remove(self, interaction: discord.Interaction, id: int):
+        conn = get_db()
+        try:
+            row = conn.execute(
+                "SELECT activity_id, text FROM activity_flavor WHERE id = ?", (id,)
+            ).fetchone()
+            if not row:
+                await interaction.response.send_message(f"No flavor line with ID `{id}`.", ephemeral=True)
+                return
+            conn.execute("DELETE FROM activity_flavor WHERE id = ?", (id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        await interaction.response.send_message(
+            f"Removed line `#{id}` from `{row['activity_id']}`:\n> {row['text']}",
+            ephemeral=True,
+        )
+
+    # ── /mmo faction ─────────────────────────────────────────────────────────
+
+    @app_commands.command(name="faction", description="View factions or join one.")
+    @app_commands.describe(join="Faction to join (leave blank to just browse)")
+    async def faction(self, interaction: discord.Interaction, join: str | None = None):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet. Use `/mmo start` to make one.", ephemeral=True)
+                return
+
+            if join is None:
+                # Show all factions with member counts
+                counts = {
+                    r["faction_id"]: r["n"]
+                    for r in conn.execute(
+                        "SELECT faction_id, COUNT(*) AS n FROM players WHERE faction_id IS NOT NULL GROUP BY faction_id"
+                    ).fetchall()
+                }
+                embed = discord.Embed(title="Factions", color=MMO_COLOR)
+                for f in FACTIONS.values():
+                    bonus_names = ", ".join(SKILLS[s].display for s in f.bonus_skills if s in SKILLS)
+                    n = counts.get(f.id, 0)
+                    value = f"{f.description}\n**Bonus skills:** {bonus_names}\n**Members:** {n}"
+                    if player["faction_id"] == f.id:
+                        value += "  *(yours)*"
+                    embed.add_field(name=f"{f.emoji} {f.name}", value=value, inline=False)
+                await interaction.response.send_message(embed=embed)
+                return
+
+            join = join.lower()
+            if join not in FACTIONS:
+                names = ", ".join(FACTIONS.keys())
+                await interaction.response.send_message(f"Unknown faction. Options: {names}", ephemeral=True)
+                return
+
+            if player["faction_id"] == join:
+                await interaction.response.send_message(f"You're already in {FACTIONS[join].name}.", ephemeral=True)
+                return
+
+            if player["faction_id"]:
+                await interaction.response.send_message(
+                    "You're already in a faction. Switching factions will be possible between seasons.",
+                    ephemeral=True,
+                )
+                return
+
+            conn.execute("UPDATE players SET faction_id = ? WHERE user_id = ?", (join, uid))
+            conn.commit()
+        finally:
+            conn.close()
+
+        f = FACTIONS[join]
+        bonus_names = ", ".join(SKILLS[s].display for s in f.bonus_skills if s in SKILLS)
+        embed = discord.Embed(
+            title=f"{f.emoji} Joined {f.name}",
+            description=f.description,
+            color=f.color,
+        )
+        embed.add_field(name="Bonus skills (1.2× XP)", value=bonus_names, inline=False)
+        await interaction.response.send_message(embed=embed)
+
+    @faction.autocomplete("join")
+    async def faction_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=f.name, value=f.id)
+            for f in FACTIONS.values()
+            if current.lower() in f.name.lower()
+        ]
+
+    # ── /mmo roster ───────────────────────────────────────────────────────────
+
+    @app_commands.command(name="roster", description="See all players and their factions.")
+    async def roster(self, interaction: discord.Interaction):
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                """SELECT user_id, name, faction_id,
+                          (SELECT SUM(xp) FROM player_skills WHERE user_id = players.user_id) AS total_xp
+                   FROM players ORDER BY faction_id NULLS LAST, total_xp DESC"""
+            ).fetchall()
+        finally:
+            conn.close()
+
+        if not rows:
+            await interaction.response.send_message("No characters yet.", ephemeral=True)
+            return
+
+        def _member_line(row) -> str:
+            member = interaction.guild.get_member(int(row["user_id"])) if interaction.guild else None
+            disc = f" *({member.display_name})*" if member else ""
+            return f"{row['name']}{disc}"
+
+        embed = discord.Embed(title="Veilwatch Roster", color=MMO_COLOR)
+
+        for faction_id, f in FACTIONS.items():
+            members = [r for r in rows if r["faction_id"] == faction_id]
+            if members:
+                embed.add_field(
+                    name=f"{f.emoji} {f.name} ({len(members)})",
+                    value="\n".join(_member_line(r) for r in members),
+                    inline=True,
+                )
+
+        unaffiliated = [r for r in rows if not r["faction_id"]]
+        if unaffiliated:
+            embed.add_field(
+                name=f"Unaffiliated ({len(unaffiliated)})",
+                value="\n".join(_member_line(r) for r in unaffiliated),
+                inline=True,
+            )
+
+        await interaction.response.send_message(embed=embed)
+
+    # ── /mmo leaderboard ──────────────────────────────────────────────────────
+
+    @app_commands.command(name="leaderboard", description="Top players in a skill.")
+    @app_commands.describe(skill="Skill to rank by")
+    async def leaderboard(self, interaction: discord.Interaction, skill: str):
+        if skill not in SKILLS:
+            await interaction.response.send_message("Unknown skill.", ephemeral=True)
+            return
+
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                """SELECT p.user_id, p.name, ps.xp
+                   FROM player_skills ps
+                   JOIN players p ON p.user_id = ps.user_id
+                   WHERE ps.skill = ?
+                   ORDER BY ps.xp DESC LIMIT 10""",
+                (skill,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        skill_def = SKILLS[skill]
+        embed = discord.Embed(
+            title=f"{skill_def.display} Leaderboard",
+            color=MMO_COLOR,
+        )
+
+        if not rows:
+            embed.description = "No one has trained this skill yet."
+        else:
+            medals = ["🥇", "🥈", "🥉"]
+            lines = []
+            for i, row in enumerate(rows):
+                rank = medals[i] if i < 3 else f"`{i+1}.`"
+                lvl = level_from_xp(row["xp"])
+                member = interaction.guild.get_member(int(row["user_id"])) if interaction.guild else None
+                disc = f" *({member.display_name})*" if member else ""
+                lines.append(f"{rank} **{row['name']}**{disc} — Lv {lvl} ({row['xp']:,} XP)")
+            embed.description = "\n".join(lines)
+
+        await interaction.response.send_message(embed=embed)
+
+    @leaderboard.autocomplete("skill")
+    async def leaderboard_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=s.display, value=s.name)
+            for s in SKILLS.values()
+            if current.lower() in s.display.lower()
+        ][:25]
+
+    # ── /mmo guide ────────────────────────────────────────────────────────────
+
+    @app_commands.command(name="guide", description="Browse the Veilwatch player guide.")
+    @app_commands.describe(topic="Topic to open (optional — defaults to Getting Started)")
+    async def guide(self, interaction: discord.Interaction, topic: str | None = None):
+        t = _GUIDE_BY_ID.get(topic or "start", _GUIDE_TOPICS[0])
+        await interaction.response.send_message(
+            embed=_guide_embed(t),
+            view=GuideView(),
+            ephemeral=True,
+        )
+
+    @guide.autocomplete("topic")
+    async def guide_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=f"{t['emoji']} {t['label']}", value=t["id"])
+            for t in _GUIDE_TOPICS
+            if current.lower() in t["label"].lower()
+        ][:25]
+
+    # ── Config helper ─────────────────────────────────────────────────────────
+
+    async def _post_welcome(self, channel: discord.TextChannel):
+        embed = discord.Embed(
+            title="Welcome to Veilwatch",
+            description=(
+                "An idle MMO run through this server. Train skills, gather resources, "
+                "join a faction, and help the settlement survive."
+            ),
+            color=MMO_COLOR,
+        )
+        embed.add_field(
+            name="Getting started",
+            value=(
+                "`/mmo start` — create your character\n"
+                "`/mmo train` — set your idle activity\n"
+                "`/mmo collect` — collect offline progress\n"
+                "`/mmo faction join` — pledge to a faction"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Factions",
+            value=(
+                "⚔️ **Thornwall** — combat skills\n"
+                "📖 **Ashveil** — crafting and knowledge\n"
+                "🧭 **Dustroad** — gathering and trade"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Other commands",
+            value=(
+                "`/mmo status` · `/mmo skills` · `/mmo inventory`\n"
+                "`/mmo gear` · `/mmo equip` · `/mmo roster`\n"
+                "`/mmo market listings` · `/mmo market sell`"
+            ),
+            inline=False,
+        )
+        embed.set_footer(text="Town events will be posted here when they occur. Use /mmo start to begin.")
+        await channel.send(embed=embed)
+
+    def _get_config(self, key: str) -> str | None:
+        conn = get_db()
+        try:
+            row = conn.execute(
+                "SELECT value FROM mmo_config WHERE key = ?", (key,)
+            ).fetchone()
+            return row["value"] if row else None
+        finally:
+            conn.close()
+
+    # ── /mmo admin (staff) ────────────────────────────────────────────────────
+
+    admin_group = app_commands.Group(
+        name="admin",
+        description="Veilwatch administration commands.",
+    )
+    admin_group.default_member_permissions = discord.Permissions(manage_guild=True)
+
+    @admin_group.command(name="setup", description="Create the Veilwatch category and channels.")
+    async def admin_setup(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        category = await guild.create_category("Veilwatch", reason="Veilwatch setup")
+        readonly_overwrite = {
+            guild.default_role: discord.PermissionOverwrite(send_messages=False),
+            guild.me: discord.PermissionOverwrite(send_messages=True),
+        }
+        channel_defs = [
+            ("settlement-news",  "Town event announcements and news.",          readonly_overwrite),
+            ("bulletin-board",   "Settlement notices and community posts.",      None),
+            ("raid-board",       "Raid and boss coordination.",                  None),
+            ("market",           "Player trading and market listings.",          None),
+            ("adventurers-hall", "Talk about your adventures in Veilwatch.",     None),
+        ]
+        created = {}
+        for name, topic, overwrites in channel_defs:
+            ch = await guild.create_text_channel(
+                name, category=category, topic=topic,
+                overwrites=overwrites or {}, reason="Veilwatch setup",
+            )
+            created[name] = ch.id
+
+        conn = get_db()
+        try:
+            for name, cid in created.items():
+                conn.execute(
+                    "INSERT OR REPLACE INTO mmo_config (key, value) VALUES (?, ?)",
+                    (f"channel_{name.replace('-', '_')}", str(cid)),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        lines = "\n".join(f"<#{cid}>" for cid in created.values())
+        await interaction.followup.send(f"Veilwatch setup complete!\n{lines}", ephemeral=True)
+
+        news_channel = self.bot.get_channel(created["settlement-news"])
+        if news_channel:
+            await self._post_welcome(news_channel)
+
+    @admin_group.command(name="fix-channels", description="Set correct permissions on Veilwatch channels (settlement-news read-only).")
+    async def admin_fix_channels(self, interaction: discord.Interaction):
+        channel_id = self._get_config("channel_settlement_news")
+        if not channel_id:
+            await interaction.response.send_message(
+                "Channels not configured. Run `/mmo admin setup` first.", ephemeral=True
+            )
+            return
+        channel = self.bot.get_channel(int(channel_id))
+        if not channel:
+            await interaction.response.send_message("Could not find #settlement-news.", ephemeral=True)
+            return
+
+        await channel.set_permissions(interaction.guild.default_role, send_messages=False)
+        await channel.set_permissions(interaction.guild.me, send_messages=True)
+        await interaction.response.send_message(
+            f"Done — {channel.mention} is now read-only for members.", ephemeral=True
+        )
+
+    @admin_group.command(name="announce", description="Re-post the Veilwatch welcome message to #settlement-news.")
+    async def admin_announce(self, interaction: discord.Interaction):
+        channel_id = self._get_config("channel_settlement_news")
+        if not channel_id:
+            await interaction.response.send_message(
+                "Settlement news channel not configured. Run `/mmo admin setup` first.", ephemeral=True
+            )
+            return
+        channel = self.bot.get_channel(int(channel_id))
+        if not channel:
+            await interaction.response.send_message("Could not find the channel.", ephemeral=True)
+            return
+        await self._post_welcome(channel)
+        await interaction.response.send_message("Posted.", ephemeral=True)
+
+    @admin_group.command(name="event", description="Manually spawn a town event.")
+    @app_commands.describe(type="Event type to spawn")
+    async def admin_event(self, interaction: discord.Interaction, type: str):
+        matching = [e for e in _EVENT_DEFS if e["type"] == type]
+        if not matching:
+            names = ", ".join(e["type"] for e in _EVENT_DEFS)
+            await interaction.response.send_message(
+                f"Unknown type. Options: {names}", ephemeral=True
+            )
+            return
+
+        channel_id = self._get_config("channel_settlement_news")
+        if not channel_id:
+            await interaction.response.send_message(
+                "Settlement news channel not configured. Run `/mmo admin setup` first.", ephemeral=True
+            )
+            return
+
+        channel = self.bot.get_channel(int(channel_id))
+        if not channel:
+            await interaction.response.send_message(
+                "Could not find the settlement news channel.", ephemeral=True
+            )
+            return
+
+        await self._spawn_event(matching[0], channel)
+        await interaction.response.send_message(
+            f"Spawned **{matching[0]['name']}**.", ephemeral=True
+        )
+
+    @admin_event.autocomplete("type")
+    async def admin_event_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=e["name"], value=e["type"])
+            for e in _EVENT_DEFS
+            if current.lower() in e["type"] or current.lower() in e["name"].lower()
+        ][:25]
+
+    @admin_group.command(name="reset-market", description="Return all active market listings to their sellers (use after changing market rules).")
+    async def admin_reset_market(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        conn = get_db()
+        try:
+            listings = conn.execute(
+                "SELECT id, seller_id, item_id, quantity FROM market_listings WHERE active = 1"
+            ).fetchall()
+            for row in listings:
+                _add_item(conn, row["seller_id"], row["item_id"], row["quantity"])
+            conn.execute("UPDATE market_listings SET active = 0 WHERE active = 1")
+            conn.commit()
+            count = len(listings)
+        finally:
+            conn.close()
+        await interaction.followup.send(
+            f"Returned {count} listing{'s' if count != 1 else ''} to their sellers and cleared the market.",
+            ephemeral=True,
+        )
+
+    # ── /mmo market ───────────────────────────────────────────────────────────
+
+    market_group = app_commands.Group(
+        name="market",
+        description="Buy and sell items with other players.",
+    )
+
+    @market_group.command(name="sell", description="List an item for sale on the market.")
+    @app_commands.describe(item="Item to sell", quantity="How many", price="Gold per item")
+    async def market_sell(self, interaction: discord.Interaction, item: str, quantity: int, price: int):
+        if quantity <= 0 or price <= 0:
+            await interaction.response.send_message("Quantity and price must be positive.", ephemeral=True)
+            return
+
+        if item in MARKET_BLOCKLIST:
+            await interaction.response.send_message(
+                f"**{ITEMS[item].name if item in ITEMS else item}** cannot be listed on the market.",
+                ephemeral=True,
+            )
+            return
+
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+
+            if item not in ITEMS:
+                await interaction.response.send_message(f"Unknown item `{item}`.", ephemeral=True)
+                return
+
+            active_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM market_listings WHERE seller_id = ? AND active = 1", (uid,)
+            ).fetchone()["n"]
+            if active_count >= MARKET_MAX_LISTINGS:
+                await interaction.response.send_message(
+                    f"You're using all {MARKET_MAX_LISTINGS} listing slots. "
+                    f"Delist something first with `/mmo market delist`.",
+                    ephemeral=True,
+                )
+                return
+
+            inv_row = conn.execute(
+                "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?", (uid, item)
+            ).fetchone()
+            have = inv_row["quantity"] if inv_row else 0
+            if have < quantity:
+                await interaction.response.send_message(
+                    f"You only have {have}× {ITEMS[item].name}.", ephemeral=True
+                )
+                return
+
+            conn.execute(
+                "UPDATE inventory SET quantity = quantity - ? WHERE user_id = ? AND item_id = ?",
+                (quantity, uid, item),
+            )
+            conn.execute(
+                "INSERT INTO market_listings (seller_id, item_id, quantity, price_each) VALUES (?, ?, ?, ?)",
+                (uid, item, quantity, price),
+            )
+            conn.commit()
+            slots_left = MARKET_MAX_LISTINGS - active_count - 1
+        finally:
+            conn.close()
+
+        total = quantity * price
+        await interaction.response.send_message(
+            f"Listed **{quantity}× {ITEMS[item].name}** at {price}g each ({total}g total). "
+            f"({slots_left} listing slot{'s' if slots_left != 1 else ''} remaining)",
+            ephemeral=True,
+        )
+
+    @market_sell.autocomplete("item")
+    async def market_sell_autocomplete(self, interaction: discord.Interaction, current: str):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                "SELECT item_id FROM inventory WHERE user_id = ? AND quantity > 0", (uid,)
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            app_commands.Choice(
+                name=ITEMS[r["item_id"]].name if r["item_id"] in ITEMS else r["item_id"],
+                value=r["item_id"],
+            )
+            for r in rows
+            if r["item_id"] not in MARKET_BLOCKLIST
+            and current.lower() in (ITEMS[r["item_id"]].name.lower() if r["item_id"] in ITEMS else r["item_id"])
+        ][:25]
+
+    @market_group.command(name="listings", description="Browse active market listings.")
+    @app_commands.describe(item="Filter by item (optional)")
+    async def market_listings(self, interaction: discord.Interaction, item: str | None = None):
+        conn = get_db()
+        try:
+            if item:
+                rows = conn.execute(
+                    """SELECT ml.id, ml.item_id, ml.quantity, ml.price_each, p.name AS seller_name
+                       FROM market_listings ml
+                       LEFT JOIN players p ON p.user_id = ml.seller_id
+                       WHERE ml.active = 1 AND ml.item_id = ?
+                       ORDER BY ml.price_each ASC LIMIT 25""",
+                    (item,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT ml.id, ml.item_id, ml.quantity, ml.price_each, p.name AS seller_name
+                       FROM market_listings ml
+                       LEFT JOIN players p ON p.user_id = ml.seller_id
+                       WHERE ml.active = 1
+                       ORDER BY ml.listed_at DESC LIMIT 25""",
+                ).fetchall()
+        finally:
+            conn.close()
+
+        title = "Market"
+        if item and item in ITEMS:
+            title = f"Market — {ITEMS[item].name}"
+
+        embed = discord.Embed(title=title, color=MMO_COLOR)
+        if not rows:
+            embed.description = "No active listings."
+        else:
+            # Group by item category
+            by_cat: dict[str, list] = {}
+            for row in rows:
+                item_def = ITEMS.get(row["item_id"])
+                cat = item_def.category if item_def else "misc"
+                by_cat.setdefault(cat, []).append(row)
+
+            sections = []
+            for cat in _MARKET_CATEGORY_ORDER:
+                cat_rows = by_cat.get(cat)
+                if not cat_rows:
+                    continue
+                emoji = _MARKET_CATEGORY_EMOJI[cat]
+                label = _MARKET_CATEGORY_LABEL[cat]
+                lines = [f"{emoji} **{label}**"]
+                for row in cat_rows:
+                    item_def = ITEMS.get(row["item_id"])
+                    name = item_def.name if item_def else row["item_id"]
+                    seller = row["seller_name"] or "?"
+                    total = row["quantity"] * row["price_each"]
+                    shop_ref = ""
+                    if item_def and item_def.value > 1:
+                        shop_price = max(1, int(item_def.value * self.SHOP_RATE))
+                        shop_ref = f" _(store: {shop_price}g)_"
+                    lines.append(
+                        f"`#{row['id']}` {name} — {row['quantity']}× · **{row['price_each']}g ea**{shop_ref} · _{seller}_ ({total}g total)"
+                    )
+                sections.append("\n".join(lines))
+
+            embed.description = "\n\n".join(sections)
+            embed.set_footer(text=f"{len(rows)} listing{'s' if len(rows) != 1 else ''} · /mmo market buy <id> to purchase")
+        await interaction.response.send_message(embed=embed)
+
+    @market_listings.autocomplete("item")
+    async def market_listings_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=itm.name, value=itm.id)
+            for itm in ITEMS.values()
+            if current.lower() in itm.name.lower()
+        ][:25]
+
+    @market_group.command(name="buy", description="Buy from a market listing.")
+    @app_commands.describe(listing_id="ID from /mmo market listings", quantity="How many (default: all)")
+    async def market_buy(self, interaction: discord.Interaction, listing_id: int, quantity: int | None = None):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+
+            listing = conn.execute(
+                "SELECT * FROM market_listings WHERE id = ? AND active = 1", (listing_id,)
+            ).fetchone()
+            if not listing:
+                await interaction.response.send_message("Listing not found or already sold.", ephemeral=True)
+                return
+            if listing["seller_id"] == uid:
+                await interaction.response.send_message("You can't buy your own listing.", ephemeral=True)
+                return
+
+            qty = quantity if quantity is not None else listing["quantity"]
+            if qty <= 0 or qty > listing["quantity"]:
+                await interaction.response.send_message(
+                    f"Invalid quantity. This listing has {listing['quantity']} available.", ephemeral=True
+                )
+                return
+
+            total_cost = qty * listing["price_each"]
+            gold_row = conn.execute(
+                "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = 'gold'", (uid,)
+            ).fetchone()
+            gold = gold_row["quantity"] if gold_row else 0
+            if gold < total_cost:
+                await interaction.response.send_message(
+                    f"You need {total_cost}g but only have {gold}g.", ephemeral=True
+                )
+                return
+
+            conn.execute(
+                "UPDATE inventory SET quantity = quantity - ? WHERE user_id = ? AND item_id = 'gold'",
+                (total_cost, uid),
+            )
+            conn.execute("""
+                INSERT INTO inventory (user_id, item_id, quantity) VALUES (?, 'gold', ?)
+                ON CONFLICT(user_id, item_id) DO UPDATE SET quantity = quantity + excluded.quantity
+            """, (listing["seller_id"], total_cost))
+            _add_item(conn, uid, listing["item_id"], qty)
+
+            remaining = listing["quantity"] - qty
+            if remaining == 0:
+                conn.execute(
+                    "UPDATE market_listings SET active = 0, quantity = 0 WHERE id = ?", (listing_id,)
+                )
+            else:
+                conn.execute(
+                    "UPDATE market_listings SET quantity = ? WHERE id = ?", (remaining, listing_id)
+                )
+            conn.commit()
+            item_name = ITEMS[listing["item_id"]].name if listing["item_id"] in ITEMS else listing["item_id"]
+        finally:
+            conn.close()
+
+        await interaction.response.send_message(
+            f"Bought **{qty}× {item_name}** for {total_cost}g.", ephemeral=True
+        )
+
+    @market_group.command(name="mine", description="View your active market listings.")
+    async def market_mine(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+            rows = conn.execute(
+                "SELECT * FROM market_listings WHERE seller_id = ? AND active = 1 ORDER BY listed_at DESC",
+                (uid,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        used = len(rows)
+        embed = discord.Embed(
+            title=f"Your Listings  ({used}/{MARKET_MAX_LISTINGS} slots)",
+            color=MMO_COLOR,
+        )
+        if not rows:
+            embed.description = "You have no active listings."
+        else:
+            lines = []
+            for row in rows:
+                item_def = ITEMS.get(row["item_id"])
+                name = item_def.name if item_def else row["item_id"]
+                total = row["quantity"] * row["price_each"]
+                lines.append(
+                    f"`#{row['id']}` **{name}** — {row['quantity']}× · {row['price_each']}g ea · _{total}g total_"
+                )
+            embed.description = "\n".join(lines)
+            embed.set_footer(text="/mmo market delist <id> to cancel a listing")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @market_group.command(name="delist", description="Cancel one of your listings and return the items.")
+    @app_commands.describe(listing_id="Listing ID to cancel")
+    async def market_delist(self, interaction: discord.Interaction, listing_id: int):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            listing = conn.execute(
+                "SELECT * FROM market_listings WHERE id = ? AND seller_id = ? AND active = 1",
+                (listing_id, uid),
+            ).fetchone()
+            if not listing:
+                await interaction.response.send_message("Listing not found or not yours.", ephemeral=True)
+                return
+
+            _add_item(conn, uid, listing["item_id"], listing["quantity"])
+            conn.execute("UPDATE market_listings SET active = 0 WHERE id = ?", (listing_id,))
+            conn.commit()
+            item_name = ITEMS[listing["item_id"]].name if listing["item_id"] in ITEMS else listing["item_id"]
+        finally:
+            conn.close()
+
+        await interaction.response.send_message(
+            f"Cancelled listing #{listing_id}. {listing['quantity']}× {item_name} returned to inventory.",
+            ephemeral=True,
+        )
+
+    # ── /mmo shop ─────────────────────────────────────────────────────────────
+    # Settlement store — buy items from players at 60% of base value.
+    # Provides a gold floor so materials are never completely worthless.
+
+    SHOP_RATE = 0.60  # Fraction of item.value paid out
+
+    shop_group = app_commands.Group(
+        name="shop",
+        description="Sell items to the settlement store.",
+    )
+
+    @shop_group.command(name="sell", description="Sell items to the settlement store for gold (60% of base value).")
+    @app_commands.describe(item="Item to sell", quantity="How many to sell")
+    async def shop_sell(self, interaction: discord.Interaction, item: str, quantity: int):
+        if quantity <= 0:
+            await interaction.response.send_message("Quantity must be positive.", ephemeral=True)
+            return
+
+        item_def = ITEMS.get(item)
+        if not item_def:
+            await interaction.response.send_message("Unknown item.", ephemeral=True)
+            return
+        if item == "gold" or item_def.value <= 1:
+            await interaction.response.send_message(
+                f"**{item_def.name}** can't be sold to the store.", ephemeral=True
+            )
+            return
+
+        price_each = max(1, int(item_def.value * self.SHOP_RATE))
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+
+            inv_row = conn.execute(
+                "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?", (uid, item)
+            ).fetchone()
+            have = inv_row["quantity"] if inv_row else 0
+            if have < quantity:
+                await interaction.response.send_message(
+                    f"You only have {have:,}× {item_def.name}.", ephemeral=True
+                )
+                return
+
+            total = price_each * quantity
+            conn.execute(
+                "UPDATE inventory SET quantity = quantity - ? WHERE user_id = ? AND item_id = ?",
+                (quantity, uid, item),
+            )
+            _add_item(conn, uid, "gold", total)
+            conn.commit()
+        finally:
+            conn.close()
+
+        await interaction.response.send_message(
+            f"Sold **{quantity:,}× {item_def.name}** to the settlement store for **{total:,}g** ({price_each}g each).",
+            ephemeral=True,
+        )
+
+    @shop_sell.autocomplete("item")
+    async def shop_sell_autocomplete(self, interaction: discord.Interaction, current: str):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                "SELECT item_id FROM inventory WHERE user_id = ? AND quantity > 0", (uid,)
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            app_commands.Choice(
+                name=f"{ITEMS[r['item_id']].name} ({max(1, int(ITEMS[r['item_id']].value * self.SHOP_RATE))}g ea)"
+                     if r["item_id"] in ITEMS else r["item_id"],
+                value=r["item_id"],
+            )
+            for r in rows
+            if r["item_id"] != "gold"
+            and r["item_id"] in ITEMS
+            and ITEMS[r["item_id"]].value > 1
+            and current.lower() in ITEMS[r["item_id"]].name.lower()
+        ][:25]
+
+    @shop_group.command(name="prices", description="Check what the settlement store pays for items.")
+    @app_commands.describe(item="Item to check (optional — shows all if omitted)")
+    async def shop_prices(self, interaction: discord.Interaction, item: str | None = None):
+        if item:
+            item_def = ITEMS.get(item)
+            if not item_def or item == "gold" or item_def.value <= 1:
+                await interaction.response.send_message("That item can't be sold to the store.", ephemeral=True)
+                return
+            price = max(1, int(item_def.value * self.SHOP_RATE))
+            await interaction.response.send_message(
+                f"**{item_def.name}**: {price}g each at the settlement store (base value: {item_def.value}g).",
+                ephemeral=True,
+            )
+        else:
+            embed = discord.Embed(
+                title="Settlement Store — Buy Prices",
+                description=f"The store pays **{int(self.SHOP_RATE * 100)}%** of an item's base value.\nUse `/mmo shop prices <item>` to check a specific item.",
+                color=MMO_COLOR,
+            )
+            # Show a few representative prices by category
+            samples: dict[str, list[str]] = {}
+            for itm in ITEMS.values():
+                if itm.id == "gold" or itm.value <= 1:
+                    continue
+                price = max(1, int(itm.value * self.SHOP_RATE))
+                samples.setdefault(itm.category, []).append(f"{itm.name}: {price}g")
+            for cat, lines in samples.items():
+                embed.add_field(name=cat.title(), value="\n".join(lines[:8]), inline=True)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @shop_prices.autocomplete("item")
+    async def shop_prices_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=itm.name, value=itm.id)
+            for itm in ITEMS.values()
+            if itm.id != "gold" and itm.value > 1 and current.lower() in itm.name.lower()
+        ][:25]
+
+    # ── Town events background task ───────────────────────────────────────────
+
+    @tasks.loop(minutes=30)
+    async def event_task(self):
+        await self._resolve_events()
+
+        conn = get_db()
+        try:
+            active = conn.execute(
+                "SELECT COUNT(*) AS n FROM town_events WHERE resolved = 0"
+            ).fetchone()["n"]
+            if active > 0:
+                return
+            last_row = conn.execute(
+                "SELECT value FROM mmo_config WHERE key = 'last_event_at'"
+            ).fetchone()
+            last_str = last_row["value"] if last_row else None
+        finally:
+            conn.close()
+
+        if last_str:
+            last = datetime.fromisoformat(last_str).replace(tzinfo=timezone.utc)
+            if (utcnow() - last).total_seconds() < 4 * 3600:
+                return
+
+        if random.random() > 0.4:
+            return
+
+        channel_id = self._get_config("channel_settlement_news")
+        if not channel_id:
+            return
+        channel = self.bot.get_channel(int(channel_id))
+        if not channel:
+            return
+
+        await self._spawn_event(random.choice(_EVENT_DEFS), channel)
+
+    @event_task.before_loop
+    async def before_event_task(self):
+        await self.bot.wait_until_ready()
+
+    async def _spawn_event(self, event_def: dict, channel: discord.TextChannel):
+        ends_at = utcnow() + timedelta(hours=event_def["duration_hours"])
+        conn = get_db()
+        try:
+            cursor = conn.execute(
+                "INSERT INTO town_events (type, description, ends_at, reward_data) VALUES (?, ?, ?, ?)",
+                (event_def["type"], event_def["description"], ends_at.isoformat(), json.dumps(event_def)),
+            )
+            event_id = cursor.lastrowid
+            conn.execute(
+                "INSERT OR REPLACE INTO mmo_config (key, value) VALUES ('last_event_at', ?)",
+                (utcnow().isoformat(),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        view = JoinEventView(event_id)
+        self.bot.add_view(view)
+
+        skill_display = SKILLS[event_def["reward_skill"]].display if event_def["reward_skill"] in SKILLS else event_def["reward_skill"]
+        embed = discord.Embed(
+            title=f"{event_def['emoji']} {event_def['name']}",
+            description=event_def["description"],
+            color=MMO_COLOR,
+        )
+        embed.add_field(name="Duration", value=f"{event_def['duration_hours']:.0f}h", inline=True)
+        embed.add_field(name="Reward skill", value=skill_display, inline=True)
+        embed.add_field(name="Ends", value=f"<t:{int(ends_at.timestamp())}:R>", inline=True)
+        embed.set_footer(text="Click Join to participate. Rewards distributed on conclusion.")
+        await channel.send(embed=embed, view=view)
+        logger.info(f"Spawned event {event_id}: {event_def['type']}")
+
+    async def _resolve_events(self):
+        conn = get_db()
+        try:
+            ended = [dict(r) for r in conn.execute(
+                "SELECT * FROM town_events WHERE resolved = 0 AND ends_at <= ?",
+                (utcnow().isoformat(),),
+            ).fetchall()]
+        finally:
+            conn.close()
+        for event in ended:
+            try:
+                await self._resolve_event(event)
+            except Exception:
+                logger.exception(f"Failed to resolve event {event['id']}")
+
+    async def _resolve_event(self, event_row: dict):
+        conn = get_db()
+        try:
+            participants = conn.execute(
+                "SELECT user_id FROM town_event_participants WHERE event_id = ?",
+                (event_row["id"],),
+            ).fetchall()
+            event_def = json.loads(event_row["reward_data"])
+
+            for p in participants:
+                _add_xp(conn, p["user_id"], event_def["reward_skill"], event_def["reward_xp"])
+                _add_item(conn, p["user_id"], "gold", event_def["reward_gold"])
+
+            conn.execute(
+                "UPDATE town SET condition = MAX(0, MIN(100, condition + ?)), xp = xp + ? WHERE id = 1",
+                (event_def["town_condition_delta"], event_def["town_xp"]),
+            )
+            conn.execute("UPDATE town_events SET resolved = 1 WHERE id = ?", (event_row["id"],))
+            conn.commit()
+            count = len(participants)
+        finally:
+            conn.close()
+
+        channel_id = self._get_config("channel_settlement_news")
+        if not channel_id:
+            return
+        channel = self.bot.get_channel(int(channel_id))
+        if not channel:
+            return
+
+        skill_display = SKILLS[event_def["reward_skill"]].display if event_def["reward_skill"] in SKILLS else event_def["reward_skill"]
+        embed = discord.Embed(
+            title=f"{event_def['emoji']} {event_def['name']} — Concluded",
+            color=MMO_COLOR,
+        )
+        embed.add_field(name="Participants", value=str(count) if count else "None", inline=True)
+        if count:
+            embed.add_field(
+                name="Rewards each",
+                value=f"+{event_def['reward_xp']:,} {skill_display} XP\n+{event_def['reward_gold']}g",
+                inline=True,
+            )
+        embed.set_footer(text="Rewards have been added to inventories.")
+        await channel.send(embed=embed)
+        logger.info(f"Resolved event {event_row['id']}: {event_row['type']} ({count} participants)")
+
+
+# ── Reward application (shared between train and collect) ─────────────────────
+
+def _apply_rewards(conn, user_id: str, skill: str, xp: int, loot: dict[str, int], consumed: dict[str, int] | None = None):
+    if xp:
+        _add_xp(conn, user_id, skill, xp)
+        if skill in COMBAT_SKILLS:
+            _add_xp(conn, user_id, "endurance", int(xp * ENDURANCE_XP_RATIO))
+    for item_id, qty in loot.items():
+        _add_item(conn, user_id, item_id, qty)
+    if consumed:
+        for item_id, qty in consumed.items():
+            conn.execute(
+                "UPDATE inventory SET quantity = MAX(0, quantity - ?) WHERE user_id = ? AND item_id = ?",
+                (qty, user_id, item_id),
+            )
+
+
+# ── Setup ─────────────────────────────────────────────────────────────────────
+
+async def setup(bot: commands.Bot):
+    await bot.add_cog(MMO(bot))
