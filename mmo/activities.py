@@ -131,11 +131,11 @@ ACTIVITIES: dict[str, Activity] = {a.id: a for a in [
 
     Activity("forest_blind",   "Forest Blind",        "trapping",    xp_per_hour=1200, level_req=20,
              description="A hunting blind in the deeper forest.",
-             loot_table=(drop("bones", 12, 28, 1.0), drop("big_bones", 3, 8, 0.4), drop("hide", 8, 20, 1.0))),
+             loot_table=(drop("bones", 12, 28, 1.0), drop("big_bones", 3, 8, 0.4), drop("hide", 8, 20, 1.0), drop("herbs", 2, 6, 0.4))),
 
     Activity("highland_hunt",  "Highland Hunt",       "trapping",    xp_per_hour=2200, level_req=40,
              description="Tracking large game across the open highlands.",
-             loot_table=(drop("big_bones", 8, 20, 1.0), drop("hide", 10, 25, 1.0), drop("dragonhide", 1, 3, 0.1))),
+             loot_table=(drop("big_bones", 8, 20, 1.0), drop("hide", 10, 25, 1.0), drop("dragonhide", 1, 3, 0.1), drop("herbs", 3, 8, 0.6))),
 
     # ── Alchemy (potions + cooking) ───────────────────────────────────────────
     Activity("cook_shrimp",    "Cook Shrimp",         "alchemy",     xp_per_hour=800,  level_req=1,
@@ -172,6 +172,11 @@ ACTIVITIES: dict[str, Activity] = {a.id: a for a in [
              description="Cook shark on a range.",
              loot_table=(drop("shark", 5, 12, 0.65),),
              consumes=(("raw_shark", 8),)),
+
+    Activity("brew_potions",    "Brew Potions",        "alchemy",     xp_per_hour=2000, level_req=20,
+             description="Brew medicinal potions from grimy herbs gathered in the wilds.",
+             loot_table=(drop("healing_potion", 8, 18, 1.0),),
+             consumes=(("herbs", 15),)),
 
     # ── Smithing ──────────────────────────────────────────────────────────────
     Activity("smelt_bronze",   "Smelt Bronze",        "smithing",    xp_per_hour=600,  level_req=1,

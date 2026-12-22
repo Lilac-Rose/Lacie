@@ -149,6 +149,32 @@ def init_db():
             active      INTEGER NOT NULL DEFAULT 1
         );
 
+        -- ── Contracts ─────────────────────────────────────────────────────────
+        -- Daily contract board: 3 tasks per player, refreshed every 24h.
+        CREATE TABLE IF NOT EXISTS contracts (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id     TEXT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            skill       TEXT NOT NULL,
+            item_id     TEXT NOT NULL,
+            target_qty  INTEGER NOT NULL,
+            progress    INTEGER NOT NULL DEFAULT 0,
+            reward_xp   INTEGER NOT NULL,
+            reward_gold INTEGER NOT NULL,
+            issued_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            completed   INTEGER NOT NULL DEFAULT 0
+        );
+
+        -- ── Loadouts ──────────────────────────────────────────────────────────
+        -- Named equipment presets players can swap between.
+        CREATE TABLE IF NOT EXISTS loadouts (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id    TEXT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            name       TEXT NOT NULL,
+            gear_json  TEXT NOT NULL,
+            saved_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(user_id, name)
+        );
+
         -- ── Seed data ────────────────────────────────────────────────────────
         INSERT OR IGNORE INTO town (id) VALUES (1);
 
