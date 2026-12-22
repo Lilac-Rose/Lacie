@@ -261,4 +261,6 @@ ITEMS: dict[str, Item] = {i.id: i for i in [
          equip_slot="body", equip_stats=EquipStats(magic_bonus=95, defense_bonus=30), skill_req={"spellcraft": 70}),
     Item("arcane_robe_bottom",  "Arcane Robe Bottom",  "Veil-threaded robe trousers.",    "armour", value=5500, stackable=False,
          equip_slot="legs", equip_stats=EquipStats(magic_bonus=72, defense_bonus=22), skill_req={"spellcraft": 70}),
+
+    Item("healing_potion", "Healing Potion", "A herbal potion that restores health.", "food", value=80, heals=20),
 ]}

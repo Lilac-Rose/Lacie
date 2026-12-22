@@ -56,6 +56,139 @@ _MARKET_CATEGORY_LABEL = {
 }
 _MARKET_CATEGORY_ORDER = ("weapon", "armour", "material", "food", "tool", "misc")
 
+CONTRACT_REFRESH_HOURS = 24
+LOADOUT_MAX_SLOTS = 3
+
+_CONTRACT_POOL: list[tuple] = [
+    # (skill, item_id, base_qty, xp_per_item, gold_per_item)
+    # Foraging
+    ("foraging",    "logs",           80,  3,  0.5),
+    ("foraging",    "oak_logs",       60,  5,  1.0),
+    ("foraging",    "willow_logs",    50,  8,  1.5),
+    ("foraging",    "maple_logs",     40, 12,  2.5),
+    ("foraging",    "yew_logs",       30, 18,  4.0),
+    ("foraging",    "magic_logs",     20, 28,  7.5),
+    # Prospecting
+    ("prospecting", "copper_ore",     80,  3,  0.6),
+    ("prospecting", "iron_ore",       60,  5,  1.5),
+    ("prospecting", "coal",           50,  7,  2.0),
+    ("prospecting", "gold_ore",       40, 10,  4.0),
+    ("prospecting", "mithril_ore",    30, 15,  7.0),
+    ("prospecting", "adamant_ore",    20, 22, 12.0),
+    ("prospecting", "rune_ore",       12, 35, 20.0),
+    # Angling
+    ("angling",     "raw_shrimp",    100,  2,  0.3),
+    ("angling",     "raw_trout",      70,  5,  1.2),
+    ("angling",     "raw_salmon",     60,  7,  2.0),
+    ("angling",     "raw_tuna",       50, 10,  3.5),
+    ("angling",     "raw_lobster",    40, 13,  6.0),
+    ("angling",     "raw_swordfish",  30, 18,  8.5),
+    ("angling",     "raw_shark",      20, 28, 15.0),
+    # Trapping
+    ("trapping",    "bones",          80,  3,  0.5),
+    ("trapping",    "big_bones",      40,  7,  1.5),
+    ("trapping",    "hide",           50,  5,  0.5),
+    # Alchemy
+    ("alchemy",     "shrimp",         80,  4,  0.5),
+    ("alchemy",     "trout",          60,  7,  2.0),
+    ("alchemy",     "lobster",        40, 13,  5.0),
+    ("alchemy",     "swordfish",      25, 20,  9.0),
+    ("alchemy",     "shark",          15, 32, 18.0),
+    # Smithing (bars)
+    ("smithing",    "bronze_bar",     60,  5,  1.5),
+    ("smithing",    "iron_bar",       50,  8,  3.5),
+    ("smithing",    "steel_bar",      40, 12,  6.5),
+    ("smithing",    "mithril_bar",    30, 18, 17.5),
+    ("smithing",    "adamant_bar",    20, 25, 28.0),
+    ("smithing",    "rune_bar",       10, 40, 75.0),
+    # Combat (gold drops)
+    ("swordplay",   "gold",          200,  2,  0.0),
+    ("swordplay",   "bones",          80,  3,  0.5),
+    ("guard",       "gold",          150,  2,  0.0),
+    ("marksmanship","gold",          150,  2,  0.0),
+    # Spellcraft / Lore
+    ("spellcraft",  "air_rune",       60,  5,  0.5),
+    ("spellcraft",  "fire_rune",      50,  7,  0.8),
+    ("lore",        "air_rune",       60,  5,  0.5),
+    ("lore",        "enchanted_cloth",20, 15,  3.0),
+    # Carpentry
+    ("carpentry",   "bronze_arrows", 100,  2,  0.2),
+    ("carpentry",   "iron_arrows",    80,  3,  0.5),
+]
+
+
+def _progress_bar(current: int, total: int, width: int = 10) -> str:
+    filled = int(current / total * width) if total > 0 else 0
+    return "█" * filled + "░" * (width - filled)
+
+
+def _get_or_generate_contracts(conn, uid: str, skills: dict[str, int]) -> list:
+    """Return active contracts from the last 24h, or generate a fresh board."""
+    cutoff = (utcnow() - timedelta(hours=CONTRACT_REFRESH_HOURS)).isoformat()
+    rows = conn.execute(
+        "SELECT * FROM contracts WHERE user_id = ? AND issued_at > ? ORDER BY id",
+        (uid, cutoff),
+    ).fetchall()
+    if rows:
+        return list(rows)
+
+    available = [e for e in _CONTRACT_POOL if level_from_xp(skills.get(e[0], 0)) >= 1]
+    if not available:
+        return []
+
+    picks = random.sample(available, min(3, len(available)))
+    issued = utcnow().isoformat()
+    for skill, item_id, base_qty, xp_per_item, gold_per_item in picks:
+        skill_level = level_from_xp(skills.get(skill, 0))
+        scale = max(1, 1 + skill_level // 25)
+        target_qty = int(base_qty * scale)
+        reward_xp   = int(target_qty * xp_per_item)
+        reward_gold = int(target_qty * gold_per_item)
+        conn.execute(
+            """INSERT INTO contracts (user_id, skill, item_id, target_qty, reward_xp, reward_gold, issued_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (uid, skill, item_id, target_qty, reward_xp, reward_gold, issued),
+        )
+
+    return conn.execute(
+        "SELECT * FROM contracts WHERE user_id = ? AND issued_at > ? ORDER BY id",
+        (uid, cutoff),
+    ).fetchall()
+
+
+def _tick_contracts(conn, uid: str, loot: dict[str, int]) -> list[dict]:
+    """Update contract progress from newly gained loot. Returns completed contracts."""
+    if not loot:
+        return []
+    contracts = conn.execute(
+        "SELECT * FROM contracts WHERE user_id = ? AND completed = 0", (uid,)
+    ).fetchall()
+    completed = []
+    for c in contracts:
+        gained = loot.get(c["item_id"], 0)
+        if gained <= 0:
+            continue
+        new_progress = min(c["target_qty"], c["progress"] + gained)
+        if new_progress >= c["target_qty"]:
+            _add_xp(conn, uid, c["skill"], c["reward_xp"])
+            _add_xp(conn, uid, "contracts", max(1, c["reward_xp"] // 5))
+            if c["reward_gold"] > 0:
+                _add_item(conn, uid, "gold", c["reward_gold"])
+            conn.execute(
+                "UPDATE contracts SET progress = ?, completed = 1 WHERE id = ?",
+                (c["target_qty"], c["id"]),
+            )
+            completed.append({
+                "item_id":    c["item_id"],
+                "target_qty": c["target_qty"],
+                "reward_xp":  c["reward_xp"],
+                "reward_gold":c["reward_gold"],
+                "skill":      c["skill"],
+            })
+        else:
+            conn.execute("UPDATE contracts SET progress = ? WHERE id = ?", (new_progress, c["id"]))
+    return completed
+
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -807,6 +940,7 @@ class MMO(commands.GroupCog, name="mmo"):
                 xp, loot, consumed, hours = _calculate_rewards(existing, player["faction_id"], conn=conn)
                 if xp > 0 or loot:
                     _apply_rewards(conn, uid, existing["skill"], xp, loot, consumed)
+                    _tick_contracts(conn, uid, loot)
                     prev_act = ACTIVITIES.get(existing["action"])
                     prev_name = prev_act.name if prev_act else existing["action"]
                     top_loot = sorted(loot.items(), key=lambda kv: kv[1], reverse=True)[:3]
@@ -897,6 +1031,7 @@ class MMO(commands.GroupCog, name="mmo"):
                 return
 
             _apply_rewards(conn, uid, act_row["skill"], xp_gained, loot, consumed)
+            completed_contracts = _tick_contracts(conn, uid, loot)
 
             # Reset the activity timer
             now = utcnow().isoformat()
@@ -960,6 +1095,15 @@ class MMO(commands.GroupCog, name="mmo"):
             ]
             embed.add_field(name="Used", value="\n".join(consumed_lines), inline=False)
 
+        if completed_contracts:
+            cc_lines = []
+            for c in completed_contracts:
+                iname = ITEMS[c["item_id"]].name if c["item_id"] in ITEMS else c["item_id"]
+                cc_lines.append(
+                    f"✅ **{c['target_qty']:,}× {iname}** → {c['reward_xp']:,} XP · {c['reward_gold']:,}g"
+                )
+            embed.add_field(name="Contracts Completed!", value="\n".join(cc_lines), inline=False)
+
         embed.set_footer(text="Activity continues. Come back in up to 12h to collect again.")
         await interaction.response.send_message(embed=embed)
 
@@ -983,6 +1127,7 @@ class MMO(commands.GroupCog, name="mmo"):
             xp_gained, loot, consumed, hours = _calculate_rewards(act_row, player["faction_id"], conn=conn)
             if xp_gained > 0 or loot:
                 _apply_rewards(conn, uid, act_row["skill"], xp_gained, loot, consumed)
+            _tick_contracts(conn, uid, loot)
 
             conn.execute("DELETE FROM activity WHERE user_id = ?", (uid,))
             conn.commit()
@@ -998,8 +1143,8 @@ class MMO(commands.GroupCog, name="mmo"):
     # ── /mmo craft ───────────────────────────────────────────────────────────
 
     @app_commands.command(name="craft", description="Craft an item from materials in your inventory.")
-    @app_commands.describe(recipe="What to craft")
-    async def craft(self, interaction: discord.Interaction, recipe: str):
+    @app_commands.describe(recipe="What to craft", quantity="How many to make (default: 1)")
+    async def craft(self, interaction: discord.Interaction, recipe: str, quantity: int = 1):
         uid = str(interaction.user.id)
 
         recipe_def = RECIPES.get(recipe)
@@ -1024,16 +1169,24 @@ class MMO(commands.GroupCog, name="mmo"):
                 )
                 return
 
-            # Check all ingredients
+            if quantity < 1 or quantity > 1000:
+                await interaction.response.send_message("Quantity must be between 1 and 1,000.", ephemeral=True)
+                return
+
+            # Check all ingredients (scaled by quantity)
             for item_id, qty_needed in recipe_def.ingredients:
+                total_needed = qty_needed * quantity
                 row = conn.execute(
                     "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?", (uid, item_id)
                 ).fetchone()
                 have = row["quantity"] if row else 0
-                if have < qty_needed:
+                if have < total_needed:
                     item_name = ITEMS[item_id].name if item_id in ITEMS else item_id
+                    can_make = have // qty_needed if qty_needed else 0
                     await interaction.response.send_message(
-                        f"You need {qty_needed}× {item_name} but only have {have}.", ephemeral=True
+                        f"You need {total_needed:,}× {item_name} for {quantity}× but only have {have:,}. "
+                        f"(Can make up to {can_make})",
+                        ephemeral=True,
                     )
                     return
 
@@ -1041,12 +1194,14 @@ class MMO(commands.GroupCog, name="mmo"):
             for item_id, qty_needed in recipe_def.ingredients:
                 conn.execute(
                     "UPDATE inventory SET quantity = quantity - ? WHERE user_id = ? AND item_id = ?",
-                    (qty_needed, uid, item_id),
+                    (qty_needed * quantity, uid, item_id),
                 )
 
             # Grant output + XP
-            _add_item(conn, uid, recipe_def.output_item, recipe_def.output_qty)
-            _add_xp(conn, uid, recipe_def.skill, recipe_def.xp_reward)
+            total_output = recipe_def.output_qty * quantity
+            total_xp     = recipe_def.xp_reward * quantity
+            _add_item(conn, uid, recipe_def.output_item, total_output)
+            _add_xp(conn, uid, recipe_def.skill, total_xp)
             conn.commit()
 
             skills_after = _get_skills(conn, uid)
@@ -1061,15 +1216,15 @@ class MMO(commands.GroupCog, name="mmo"):
         lvl_after  = level_from_xp(skills_after.get(recipe_def.skill, 0))
 
         embed = discord.Embed(title=f"Crafted — {output_name}", color=MMO_COLOR)
-        embed.add_field(name="Output", value=f"{recipe_def.output_qty}× {output_name}", inline=True)
-        xp_line = f"+{recipe_def.xp_reward} {skill_display} XP (level {lvl_after})"
+        embed.add_field(name="Output", value=f"{total_output:,}× {output_name}", inline=True)
+        xp_line = f"+{total_xp:,} {skill_display} XP (level {lvl_after})"
         if lvl_after > lvl_before:
             xp_line += f"\n🎉 **Level up!** {lvl_before} → {lvl_after}"
         embed.add_field(name="XP", value=xp_line, inline=True)
 
         ing_lines = []
         for item_id, qty in recipe_def.ingredients:
-            ing_lines.append(f"-{qty}× {ITEMS[item_id].name if item_id in ITEMS else item_id}")
+            ing_lines.append(f"-{qty * quantity:,}× {ITEMS[item_id].name if item_id in ITEMS else item_id}")
         embed.add_field(name="Used", value="\n".join(ing_lines), inline=False)
 
         await interaction.response.send_message(embed=embed)
@@ -1137,7 +1292,7 @@ class MMO(commands.GroupCog, name="mmo"):
                     lines.append(f"{name}: {row['quantity']:,}")
             embed.description = "\n".join(lines)
 
-        await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
     # ── /mmo equip / unequip / gear ──────────────────────────────────────────
@@ -1623,6 +1778,288 @@ class MMO(commands.GroupCog, name="mmo"):
             app_commands.Choice(name=f"{t['emoji']} {t['label']}", value=t["id"])
             for t in _GUIDE_TOPICS
             if current.lower() in t["label"].lower()
+        ][:25]
+
+    # ── /mmo contracts ────────────────────────────────────────────────────────
+
+    @app_commands.command(name="contracts", description="View your daily contract board.")
+    async def contracts_cmd(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("No character yet. Use `/mmo start`.", ephemeral=True)
+                return
+            skills = _get_skills(conn, uid)
+            board = _get_or_generate_contracts(conn, uid, skills)
+            conn.commit()
+        finally:
+            conn.close()
+
+        now = utcnow()
+        if board:
+            earliest = min(
+                datetime.fromisoformat(c["issued_at"]).replace(tzinfo=timezone.utc)
+                for c in board
+            )
+            refresh_at = earliest + timedelta(hours=CONTRACT_REFRESH_HOURS)
+            remaining  = max(timedelta(0), refresh_at - now)
+            rh = int(remaining.total_seconds() // 3600)
+            rm = int((remaining.total_seconds() % 3600) // 60)
+            refresh_str = f"refreshes in {rh}h {rm}m" if remaining.total_seconds() > 0 else "ready to refresh"
+        else:
+            refresh_str = "no contracts"
+
+        contracts_xp = skills.get("contracts", 0)
+        contracts_lvl = level_from_xp(contracts_xp)
+
+        embed = discord.Embed(
+            title=f"📋 Contract Board  ({refresh_str})",
+            color=MMO_COLOR,
+        )
+
+        if not board:
+            embed.description = "No contracts available yet."
+        else:
+            sections = []
+            for c in board:
+                item_def = ITEMS.get(c["item_id"])
+                iname    = item_def.name if item_def else c["item_id"]
+                skill_def = SKILLS.get(c["skill"])
+                sname    = skill_def.display if skill_def else c["skill"]
+                prog     = c["progress"]
+                tgt      = c["target_qty"]
+                bar      = _progress_bar(prog, tgt)
+                pct      = int(prog / tgt * 100) if tgt > 0 else 100
+
+                if c["completed"]:
+                    sections.append(f"✅ ~~{tgt:,}× {iname}~~ — _completed_")
+                else:
+                    sections.append(
+                        f"**{tgt:,}× {iname}** _{sname}_\n"
+                        f"{bar} {prog:,}/{tgt:,} ({pct}%)\n"
+                        f"Reward: **{c['reward_xp']:,} XP** · **{c['reward_gold']:,}g**"
+                    )
+            embed.description = "\n\n".join(sections)
+
+        embed.set_footer(text=f"Contracts lv {contracts_lvl} · Board refreshes every 24h · Progress tracked automatically on /mmo collect")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    # ── /mmo loadout ──────────────────────────────────────────────────────────
+
+    loadout_group = app_commands.Group(
+        name="loadout",
+        description="Save and swap equipment loadouts.",
+    )
+
+    @loadout_group.command(name="save", description="Save your current gear as a named loadout.")
+    @app_commands.describe(name="Loadout name (e.g. 'melee', 'range', 'magic')")
+    async def loadout_save(self, interaction: discord.Interaction, name: str):
+        if len(name) > 24:
+            await interaction.response.send_message("Name must be 24 characters or fewer.", ephemeral=True)
+            return
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("No character yet.", ephemeral=True)
+                return
+
+            # Check slot count (don't count the one being overwritten)
+            count = conn.execute(
+                "SELECT COUNT(*) AS n FROM loadouts WHERE user_id = ? AND name != ?", (uid, name)
+            ).fetchone()["n"]
+            if count >= LOADOUT_MAX_SLOTS:
+                await interaction.response.send_message(
+                    f"You already have {LOADOUT_MAX_SLOTS} loadouts. Delete one first with `/mmo loadout delete`.",
+                    ephemeral=True,
+                )
+                return
+
+            rows = conn.execute(
+                "SELECT slot, item_id FROM equipment WHERE user_id = ?", (uid,)
+            ).fetchall()
+            gear = {r["slot"]: r["item_id"] for r in rows}
+            if not gear:
+                await interaction.response.send_message("Nothing equipped to save.", ephemeral=True)
+                return
+
+            conn.execute(
+                """INSERT INTO loadouts (user_id, name, gear_json, saved_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(user_id, name) DO UPDATE SET gear_json = excluded.gear_json, saved_at = excluded.saved_at""",
+                (uid, name, json.dumps(gear), utcnow().isoformat()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        slots_used = [f"{s.title()}: {ITEMS[i].name if i in ITEMS else i}" for s, i in gear.items()]
+        embed = discord.Embed(title=f"Loadout Saved — {name}", color=MMO_COLOR)
+        embed.description = "\n".join(slots_used)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @loadout_group.command(name="load", description="Swap to a saved loadout.")
+    @app_commands.describe(name="Loadout to equip")
+    async def loadout_load(self, interaction: discord.Interaction, name: str):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("No character yet.", ephemeral=True)
+                return
+
+            row = conn.execute(
+                "SELECT gear_json FROM loadouts WHERE user_id = ? AND name = ?", (uid, name)
+            ).fetchone()
+            if not row:
+                await interaction.response.send_message(f"No loadout named **{name}**.", ephemeral=True)
+                return
+
+            target_gear: dict[str, str] = json.loads(row["gear_json"])
+
+            # Check all items exist in inventory (or current equipment)
+            skills = _get_skills(conn, uid)
+            current_equip = {r["slot"]: r["item_id"] for r in conn.execute(
+                "SELECT slot, item_id FROM equipment WHERE user_id = ?", (uid,)
+            ).fetchall()}
+
+            missing = []
+            for slot, item_id in target_gear.items():
+                # Item is fine if it's already equipped in that slot
+                if current_equip.get(slot) == item_id:
+                    continue
+                # Otherwise must be in inventory
+                inv = conn.execute(
+                    "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?", (uid, item_id)
+                ).fetchone()
+                if not inv or inv["quantity"] < 1:
+                    item_def = ITEMS.get(item_id)
+                    missing.append(item_def.name if item_def else item_id)
+
+            if missing:
+                await interaction.response.send_message(
+                    f"Missing from inventory: {', '.join(missing)}", ephemeral=True
+                )
+                return
+
+            # Check skill requirements for all target items
+            for slot, item_id in target_gear.items():
+                item_def = ITEMS.get(item_id)
+                if item_def and item_def.skill_req:
+                    for skill_name, req_level in item_def.skill_req.items():
+                        if level_from_xp(skills.get(skill_name, 0)) < req_level:
+                            s_disp = SKILLS[skill_name].display if skill_name in SKILLS else skill_name
+                            await interaction.response.send_message(
+                                f"You need level {req_level} {s_disp} to equip {item_def.name}.", ephemeral=True
+                            )
+                            return
+
+            # Unequip everything into inventory (except items going straight into the new loadout)
+            for slot, old_item in current_equip.items():
+                if target_gear.get(slot) != old_item:
+                    _add_item(conn, uid, old_item, 1)
+            conn.execute("DELETE FROM equipment WHERE user_id = ?", (uid,))
+
+            # Equip all items from the loadout
+            for slot, item_id in target_gear.items():
+                if current_equip.get(slot) != item_id:
+                    conn.execute(
+                        "UPDATE inventory SET quantity = quantity - 1 WHERE user_id = ? AND item_id = ?",
+                        (uid, item_id),
+                    )
+                conn.execute(
+                    "INSERT INTO equipment (user_id, slot, item_id) VALUES (?, ?, ?)",
+                    (uid, slot, item_id),
+                )
+
+            conn.commit()
+        finally:
+            conn.close()
+
+        lines = [
+            f"**{s.title()}** — {ITEMS[i].name if i in ITEMS else i}"
+            for s, i in target_gear.items()
+        ]
+        embed = discord.Embed(title=f"Loadout Equipped — {name}", color=MMO_COLOR)
+        embed.description = "\n".join(lines)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @loadout_load.autocomplete("name")
+    async def loadout_load_autocomplete(self, interaction: discord.Interaction, current: str):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                "SELECT name FROM loadouts WHERE user_id = ?", (uid,)
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            app_commands.Choice(name=r["name"], value=r["name"])
+            for r in rows if current.lower() in r["name"].lower()
+        ][:25]
+
+    @loadout_group.command(name="list", description="See your saved loadouts.")
+    async def loadout_list(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                "SELECT name, gear_json FROM loadouts WHERE user_id = ? ORDER BY saved_at", (uid,)
+            ).fetchall()
+        finally:
+            conn.close()
+
+        embed = discord.Embed(
+            title=f"Loadouts ({len(rows)}/{LOADOUT_MAX_SLOTS} slots)", color=MMO_COLOR
+        )
+        if not rows:
+            embed.description = "No loadouts saved. Use `/mmo loadout save <name>`."
+        else:
+            for row in rows:
+                gear = json.loads(row["gear_json"])
+                lines = [
+                    f"{s.title()}: {ITEMS[i].name if i in ITEMS else i}"
+                    for s, i in gear.items()
+                ]
+                embed.add_field(name=row["name"], value="\n".join(lines), inline=True)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @loadout_group.command(name="delete", description="Delete a saved loadout.")
+    @app_commands.describe(name="Loadout to delete")
+    async def loadout_delete(self, interaction: discord.Interaction, name: str):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            deleted = conn.execute(
+                "DELETE FROM loadouts WHERE user_id = ? AND name = ?", (uid, name)
+            ).rowcount
+            conn.commit()
+        finally:
+            conn.close()
+
+        if deleted:
+            await interaction.response.send_message(f"Deleted loadout **{name}**.", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"No loadout named **{name}**.", ephemeral=True)
+
+    @loadout_delete.autocomplete("name")
+    async def loadout_delete_autocomplete(self, interaction: discord.Interaction, current: str):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                "SELECT name FROM loadouts WHERE user_id = ?", (uid,)
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            app_commands.Choice(name=r["name"], value=r["name"])
+            for r in rows if current.lower() in r["name"].lower()
         ][:25]
 
     # ── Config helper ─────────────────────────────────────────────────────────
