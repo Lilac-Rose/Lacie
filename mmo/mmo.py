@@ -2185,9 +2185,11 @@ class MMO(commands.GroupCog, name="mmo"):
             if current.lower() in s.display.lower()
         ][:25]
 
-    # ── /mmo item ─────────────────────────────────────────────────────────────
+    # ── /mmo lookup ───────────────────────────────────────────────────────────
 
-    @app_commands.command(name="item", description="Look up an item — how to get it, what it's used for.")
+    lookup_group = app_commands.Group(name="lookup", description="Look up items and skill training info.")
+
+    @lookup_group.command(name="item", description="Look up an item — how to get it, what it's used for.")
     @app_commands.describe(item="Item to look up")
     async def item_lookup(self, interaction: discord.Interaction, item: str):
         item_def = ITEMS.get(item)
@@ -2271,9 +2273,9 @@ class MMO(commands.GroupCog, name="mmo"):
             if current.lower() in itm.name.lower() or current.lower() in iid.lower()
         ][:25]
 
-    # ── /mmo wiki ─────────────────────────────────────────────────────────────
+    # ── /mmo lookup skill ─────────────────────────────────────────────────────
 
-    @app_commands.command(name="wiki", description="Training guide for a skill — activities, recipes, XP rates, and quests.")
+    @lookup_group.command(name="skill", description="Training guide for a skill — activities, recipes, XP rates, and quests.")
     @app_commands.describe(skill="Skill to look up")
     async def wiki(self, interaction: discord.Interaction, skill: str):
         if skill not in SKILLS:
@@ -2354,7 +2356,7 @@ class MMO(commands.GroupCog, name="mmo"):
                 )
             embed.add_field(name="Quests That Reward XP", value="\n".join(q_lines), inline=False)
 
-        embed.set_footer(text="/mmo item <name> for item details · /mmo quest list skill:<name> to filter quests")
+        embed.set_footer(text="/mmo lookup item <name> for item details · /mmo quest list skill:<name> to filter quests")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @wiki.autocomplete("skill")
