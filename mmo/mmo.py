@@ -2271,6 +2271,100 @@ class MMO(commands.GroupCog, name="mmo"):
             if current.lower() in itm.name.lower() or current.lower() in iid.lower()
         ][:25]
 
+    # ── /mmo wiki ─────────────────────────────────────────────────────────────
+
+    @app_commands.command(name="wiki", description="Training guide for a skill — activities, recipes, XP rates, and quests.")
+    @app_commands.describe(skill="Skill to look up")
+    async def wiki(self, interaction: discord.Interaction, skill: str):
+        if skill not in SKILLS:
+            await interaction.response.send_message("Unknown skill.", ephemeral=True)
+            return
+
+        sk = SKILLS[skill]
+        activities = BY_SKILL.get(skill, [])
+        recipes = sorted(RECIPES_BY_SKILL.get(skill, []), key=lambda r: r.level_req)
+        related_quests = [q for q in QUESTS.values() if any(s == skill for s, _ in q.reward_xp)]
+        faction_bonuses = [f for f in FACTIONS.values() if skill in f.bonus_skills]
+
+        _CAT_EMOJI = {"combat": "⚔️", "gathering": "🌲", "processing": "🔥", "support": "📚"}
+        cat_emoji = _CAT_EMOJI.get(sk.category, "📋")
+
+        embed = discord.Embed(
+            title=f"{cat_emoji} {sk.display}",
+            description=f"*{sk.description}*\n**Category:** {sk.category.capitalize()}",
+            color=MMO_COLOR,
+        )
+
+        if faction_bonuses:
+            embed.add_field(
+                name="Faction Bonus (1.2× XP)",
+                value="  ".join(f"{f.emoji} {f.name}" for f in faction_bonuses),
+                inline=False,
+            )
+
+        if activities:
+            act_lines = []
+            for a in activities:
+                line = f"**Lv {a.level_req}** — {a.name} · **{a.xp_per_hour:,.0f} XP/hr**"
+                if a.consumes:
+                    cons = ", ".join(
+                        f"{q}× {ITEMS[i].name if i in ITEMS else i}" for i, q in a.consumes
+                    )
+                    line += f"\n  ↳ Needs: {cons}/hr"
+                if a.food_per_hour > 0:
+                    line += f" · 🍖 {a.food_per_hour}/hr"
+                if a.loot_table:
+                    main_drops = ", ".join(
+                        f"{d.min_qty}–{d.max_qty}× {ITEMS[d.item_id].name if d.item_id in ITEMS else d.item_id}"
+                        for d in a.loot_table[:3]
+                    )
+                    line += f"\n  ↳ Drops: {main_drops}"
+                act_lines.append(line)
+            # Split into chunks if many activities (field limit 1024 chars)
+            full = "\n".join(act_lines)
+            if len(full) <= 1024:
+                embed.add_field(name="Training Activities", value=full, inline=False)
+            else:
+                mid = len(act_lines) // 2
+                embed.add_field(name="Training Activities", value="\n".join(act_lines[:mid]), inline=False)
+                embed.add_field(name="\u200b", value="\n".join(act_lines[mid:]), inline=False)
+
+        if recipes:
+            rec_lines = []
+            for r in recipes[:15]:
+                ing = ", ".join(
+                    f"{q}× {ITEMS[i].name if i in ITEMS else i}" for i, q in r.ingredients
+                )
+                output = ITEMS[r.output_item].name if r.output_item in ITEMS else r.output_item
+                rec_lines.append(f"**Lv {r.level_req}** — {output} · {ing} · {r.xp_reward} XP")
+            full = "\n".join(rec_lines)
+            if len(full) <= 1024:
+                embed.add_field(name="Craftable Items (`/mmo craft`)", value=full, inline=False)
+            else:
+                mid = len(rec_lines) // 2
+                embed.add_field(name="Craftable Items (`/mmo craft`)", value="\n".join(rec_lines[:mid]), inline=False)
+                embed.add_field(name="\u200b", value="\n".join(rec_lines[mid:]), inline=False)
+
+        if related_quests:
+            q_lines = []
+            for q in related_quests:
+                xp = next(x for s, x in q.reward_xp if s == skill)
+                q_lines.append(
+                    f"{TIER_EMOJI.get(q.tier, '')} {q.emoji} **{q.name}** *(+{xp:,} XP · {q.tier})*"
+                )
+            embed.add_field(name="Quests That Reward XP", value="\n".join(q_lines), inline=False)
+
+        embed.set_footer(text="/mmo item <name> for item details · /mmo quest list skill:<name> to filter quests")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @wiki.autocomplete("skill")
+    async def wiki_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=s.display, value=s.name)
+            for s in SKILLS.values()
+            if current.lower() in s.display.lower()
+        ][:25]
+
     # ── /mmo guide ────────────────────────────────────────────────────────────
 
     @app_commands.command(name="guide", description="Browse the Veilwatch player guide.")
@@ -3201,7 +3295,11 @@ class MMO(commands.GroupCog, name="mmo"):
     )
 
     @quest_group.command(name="list", description="Browse all quests and your progress.")
-    async def quest_list(self, interaction: discord.Interaction):
+    @app_commands.describe(skill="Filter to quests that reward XP in this skill (optional)")
+    async def quest_list(self, interaction: discord.Interaction, skill: str | None = None):
+        if skill is not None and skill not in SKILLS:
+            await interaction.response.send_message("Unknown skill.", ephemeral=True)
+            return
         uid = str(interaction.user.id)
         conn = get_db()
         try:
@@ -3219,15 +3317,19 @@ class MMO(commands.GroupCog, name="mmo"):
         finally:
             conn.close()
 
+        visible = {
+            qid: q for qid, q in QUESTS.items()
+            if skill is None or any(s == skill for s, _ in q.reward_xp)
+        }
         total_qp = sum(q.quest_points for q in QUESTS.values())
-        embed = discord.Embed(
-            title="Quests",
-            description=f"**{qp}/{total_qp}** quest points earned",
-            color=MMO_COLOR,
-        )
+        title = f"Quests — {SKILLS[skill].display} XP" if skill else "Quests"
+        desc = f"**{qp}/{total_qp}** quest points earned"
+        if skill and not visible:
+            desc += f"\n_No quests reward {SKILLS[skill].display} XP._"
+        embed = discord.Embed(title=title, description=desc, color=MMO_COLOR)
         for tier in TIERS:
             lines = []
-            for q in QUESTS.values():
+            for q in visible.values():
                 if q.tier != tier:
                     continue
                 if q.id in completed:
@@ -3236,7 +3338,11 @@ class MMO(commands.GroupCog, name="mmo"):
                     status = "🔄"
                 else:
                     status = "⬜"
-                lines.append(f"{status} {q.emoji} **{q.name}** — _{q.description}_")
+                xp_note = ""
+                if skill:
+                    xp = next((x for s, x in q.reward_xp if s == skill), 0)
+                    xp_note = f" *(+{xp:,} XP)*"
+                lines.append(f"{status} {q.emoji} **{q.name}**{xp_note} — _{q.description}_")
             if lines:
                 embed.add_field(
                     name=f"{TIER_EMOJI[tier]} {tier.capitalize()}",
@@ -3245,6 +3351,14 @@ class MMO(commands.GroupCog, name="mmo"):
                 )
         embed.set_footer(text="/mmo quest view <name> for details · /mmo quest advance <name> to progress")
         await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @quest_list.autocomplete("skill")
+    async def quest_list_skill_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=s.display, value=s.name)
+            for s in SKILLS.values()
+            if current.lower() in s.display.lower()
+        ][:25]
 
     @quest_group.command(name="view", description="View a quest's details and your progress.")
     @app_commands.describe(quest="Quest to view")
