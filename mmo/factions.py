@@ -45,7 +45,7 @@ FACTIONS: dict[str, Faction] = {f.id: f for f in [
             "outlast any blade. Keepers of the settlement's history and craft."
         ),
         perk="The settlement store pays 70% of item value instead of 60%.",
-        bonus_skills=frozenset({"smithing", "alchemy", "tailoring", "lore"}),
+        bonus_skills=frozenset({"smithing", "alchemy", "tailoring", "lore", "spellcraft"}),
         town_buildings=("forge", "library"),
         color=0x8E44AD,  # Purple
         emoji="📖",
