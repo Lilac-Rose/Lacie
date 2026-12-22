@@ -122,4 +122,24 @@ ORIGINS: dict[str, Origin] = {o.id: o for o in [
         starting_gold=25,
         portrait="origin_tidecaller",
     ),
+    Origin(
+        id="veilborn",
+        name="Veilborn",
+        emoji="🌑",
+        tagline="You didn't choose the veil. The veil chose you.",
+        description=(
+            "Something shifted in the world the night you were born, "
+            "and you've felt it ever since. Dreams that aren't quite dreams. "
+            "Voices in the static between words. "
+            "You came to the settlement for a reason you can't quite name — "
+            "but the runes respond to your touch like old friends."
+        ),
+        starting_items=(
+            StartingItem("air_rune", 20),
+            StartingItem("fire_rune", 15),
+            StartingItem("enchanted_cloth", 3),
+        ),
+        starting_gold=10,
+        portrait="origin_veilborn",
+    ),
 ]}

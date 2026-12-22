@@ -16,6 +16,7 @@ class Faction:
     id: str
     name: str
     description: str
+    perk: str                          # Short description of the faction-exclusive bonus
     bonus_skills: frozenset[str]       # Skills that get XP_BONUS_RATE
     town_buildings: tuple[str, ...]    # Buildings this faction can control
     color: int                         # Discord embed color (hex int)
@@ -30,6 +31,7 @@ FACTIONS: dict[str, Faction] = {f.id: f for f in [
             "Warriors and defenders who keep the settlement standing. "
             "Where others flee, the Thornwall holds the line."
         ),
+        perk="Combat activities drop 15% extra gold.",
         bonus_skills=frozenset({"swordplay", "marksmanship", "spellcraft", "guard"}),
         town_buildings=("barracks", "arena"),
         color=0xC0392B,  # Deep red
@@ -42,6 +44,7 @@ FACTIONS: dict[str, Faction] = {f.id: f for f in [
             "Scholars and craftspeople who believe the pen and the forge "
             "outlast any blade. Keepers of the settlement's history and craft."
         ),
+        perk="The settlement store pays 70% of item value instead of 60%.",
         bonus_skills=frozenset({"smithing", "alchemy", "tailoring", "lore"}),
         town_buildings=("forge", "library"),
         color=0x8E44AD,  # Purple
@@ -54,6 +57,7 @@ FACTIONS: dict[str, Faction] = {f.id: f for f in [
             "Wanderers, scouts, and traders who keep the settlement supplied. "
             "They know every route and every price."
         ),
+        perk="Earn 7 market listing slots instead of 6.",
         bonus_skills=frozenset({"foraging", "prospecting", "angling", "trapping", "commerce"}),
         town_buildings=("market", "trading_post"),
         color=0xD4A017,  # Amber
