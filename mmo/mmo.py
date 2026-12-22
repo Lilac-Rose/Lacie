@@ -1110,22 +1110,29 @@ class MMO(commands.GroupCog, name="mmo"):
 
     @train.autocomplete("skill")
     async def train_skill_autocomplete(self, interaction: discord.Interaction, current: str):
-        return [
-            app_commands.Choice(name=s.display, value=s.name)
-            for s in SKILLS.values()
-            if current.lower() in s.display.lower() and s.name in BY_SKILL
-        ][:25]
+        try:
+            return [
+                app_commands.Choice(name=s.display, value=s.name)
+                for s in SKILLS.values()
+                if current.lower() in s.display.lower() and s.name in BY_SKILL
+            ][:25]
+        except Exception:
+            logger.exception("Error in train skill autocomplete")
+            return []
 
     @train.autocomplete("action")
     async def train_action_autocomplete(self, interaction: discord.Interaction, current: str):
-        # Read whichever skill the user has typed so far
-        skill_val = interaction.namespace.skill
-        source = BY_SKILL.get(skill_val, list(ACTIVITIES.values()))
-        return [
-            app_commands.Choice(name=a.name, value=a.id)
-            for a in source
-            if current.lower() in a.name.lower()
-        ][:25]
+        try:
+            skill_val = interaction.namespace.skill
+            source = BY_SKILL.get(skill_val, list(ACTIVITIES.values()))
+            return [
+                app_commands.Choice(name=a.name, value=a.id)
+                for a in source
+                if current.lower() in a.name.lower()
+            ][:25]
+        except Exception:
+            logger.exception("Error in train action autocomplete")
+            return []
 
     # ── /mmo collect ─────────────────────────────────────────────────────────
 
