@@ -1859,11 +1859,13 @@ class MMO(commands.GroupCog, name="mmo"):
                 return
 
             if change is None:
-                embed = discord.Embed(
-                    title="Origins",
-                    description=f"Change your origin with `/mmo origin <name>` for **{self.ORIGIN_CHANGE_COST} gold**.",
-                    color=MMO_COLOR,
+                no_origin = player["origin_id"] is None
+                desc = (
+                    "You haven't chosen an origin yet — pick one free with `/mmo origin <name>`."
+                    if no_origin else
+                    f"Change your origin with `/mmo origin <name>` for **{self.ORIGIN_CHANGE_COST} gold**."
                 )
+                embed = discord.Embed(title="Origins", description=desc, color=MMO_COLOR)
                 for o in ORIGINS.values():
                     val = f"*{o.tagline}*\n{o.description}"
                     if player["origin_id"] == o.id:
@@ -1881,32 +1883,36 @@ class MMO(commands.GroupCog, name="mmo"):
                 await interaction.response.send_message("You already have that origin.", ephemeral=True)
                 return
 
-            gold_row = conn.execute(
-                "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = 'gold'", (uid,)
-            ).fetchone()
-            gold = gold_row["quantity"] if gold_row else 0
-            if gold < self.ORIGIN_CHANGE_COST:
-                await interaction.response.send_message(
-                    f"You need **{self.ORIGIN_CHANGE_COST}g** to change origins (you have {gold}g).",
-                    ephemeral=True,
-                )
-                return
+            free = player["origin_id"] is None  # First-time pick is free
 
-            conn.execute(
-                "UPDATE inventory SET quantity = quantity - ? WHERE user_id = ? AND item_id = 'gold'",
-                (self.ORIGIN_CHANGE_COST, uid),
-            )
+            if not free:
+                gold_row = conn.execute(
+                    "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = 'gold'", (uid,)
+                ).fetchone()
+                gold = gold_row["quantity"] if gold_row else 0
+                if gold < self.ORIGIN_CHANGE_COST:
+                    await interaction.response.send_message(
+                        f"You need **{self.ORIGIN_CHANGE_COST}g** to change origins (you have {gold}g).",
+                        ephemeral=True,
+                    )
+                    return
+                conn.execute(
+                    "UPDATE inventory SET quantity = quantity - ? WHERE user_id = ? AND item_id = 'gold'",
+                    (self.ORIGIN_CHANGE_COST, uid),
+                )
+
             conn.execute("UPDATE players SET origin_id = ? WHERE user_id = ?", (change, uid))
             conn.commit()
         finally:
             conn.close()
 
         embed = discord.Embed(
-            title=f"Origin changed to {origin.emoji} {origin.name}",
+            title=f"Origin set to {origin.emoji} {origin.name}" if free else f"Origin changed to {origin.emoji} {origin.name}",
             description=origin.description,
             color=MMO_COLOR,
         )
-        embed.set_footer(text=f"-{self.ORIGIN_CHANGE_COST} gold")
+        if not free:
+            embed.set_footer(text=f"-{self.ORIGIN_CHANGE_COST} gold")
         await interaction.response.send_message(embed=embed)
 
     @origin_cmd.autocomplete("change")
