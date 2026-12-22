@@ -175,6 +175,43 @@ def init_db():
             UNIQUE(user_id, name)
         );
 
+        -- ── Quests ────────────────────────────────────────────────────────────
+        -- Tracks how many times each player has collected from each activity.
+        -- Incremented on every /mmo collect and /mmo train (inline collect).
+        -- Used by quest activity-count requirements.
+        CREATE TABLE IF NOT EXISTS activity_counts (
+            user_id  TEXT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            activity TEXT NOT NULL,
+            count    INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, activity)
+        );
+
+        -- Active quest progress. stage = index into quest.stages the player is on.
+        CREATE TABLE IF NOT EXISTS quest_progress (
+            user_id    TEXT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            quest_id   TEXT NOT NULL,
+            stage      INTEGER NOT NULL DEFAULT 0,
+            started_at REAL NOT NULL,
+            PRIMARY KEY (user_id, quest_id)
+        );
+
+        -- Completed quests.
+        CREATE TABLE IF NOT EXISTS quest_completions (
+            user_id      TEXT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            quest_id     TEXT NOT NULL,
+            completed_at REAL NOT NULL,
+            PRIMARY KEY (user_id, quest_id)
+        );
+
+        -- ── Achievement diaries ───────────────────────────────────────────────
+        CREATE TABLE IF NOT EXISTS achievement_completions (
+            user_id      TEXT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            diary_id     TEXT NOT NULL,
+            tier         TEXT NOT NULL,  -- 'Easy' | 'Medium' | 'Hard' | 'Elite'
+            completed_at REAL NOT NULL,
+            PRIMARY KEY (user_id, diary_id, tier)
+        );
+
         -- ── Seed data ────────────────────────────────────────────────────────
         INSERT OR IGNORE INTO town (id) VALUES (1);
 

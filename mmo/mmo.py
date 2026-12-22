@@ -29,6 +29,8 @@ from .origins import ORIGINS, Origin
 from .sprites import portrait_sprite, attach_thumbnail
 from .flavor import get_flavor
 from .recipes import RECIPES, BY_SKILL as RECIPES_BY_SKILL
+from .quests import QUESTS, TIERS, TIER_EMOJI, TIER_COLOR
+from .achievements import DIARIES
 
 logger = get_logger(__name__)
 
@@ -829,6 +831,45 @@ _GUIDE_TOPICS: list[dict] = [
             "You can only join once — switching may be possible between seasons."
         ),
     },
+    {
+        "id": "quests",
+        "label": "Quests",
+        "emoji": "📜",
+        "title": "Quests",
+        "body": (
+            "Quests are multi-stage stories that reward XP, gold, items, and **quest points**.\n\n"
+            "**Four tiers:** 🌱 Novice · ⚔️ Intermediate · 🔥 Advanced · ⭐ Master\n\n"
+            "**Commands**\n"
+            "`/mmo quest list` — browse all 23 quests with your completion status.\n"
+            "`/mmo quest view <name>` — see a quest's story, tasks, and rewards.\n"
+            "`/mmo quest advance <name>` — start a quest or advance to the next stage.\n\n"
+            "**How quests work**\n"
+            "Each quest unfolds in stages. When you `/mmo quest advance`, you'll see the opening "
+            "scene and your first objective. Complete it — gather items, train skills, or finish "
+            "activities — then advance again to continue the story.\n\n"
+            "Some quests require others to be completed first. Check prerequisites in `/mmo quest view`.\n\n"
+            "Quest points accumulate across all completed quests and unlock later content."
+        ),
+    },
+    {
+        "id": "achievements",
+        "label": "Achievement Diaries",
+        "emoji": "🏆",
+        "title": "Achievement Diaries",
+        "body": (
+            "Achievement diaries reward dedicated play across different disciplines.\n\n"
+            "**Three diaries, four tiers each (Easy → Elite):**\n"
+            "🏘️ **Settler's Log** — gathering, smithing, alchemy, and gold milestones.\n"
+            "⚔️ **Warrior's Record** — combat skill levels and activity completions.\n"
+            "⚒️ **Artisan's Compendium** — smithing, alchemy, lore, and carpentry mastery.\n\n"
+            "**Commands**\n"
+            "`/mmo achievements list` — see all three diaries and your tier progress.\n"
+            "`/mmo achievements view <diary>` — see every task with ✅/❌ per requirement.\n"
+            "`/mmo achievements claim <diary> <tier>` — collect your reward once all tasks are done.\n\n"
+            "_Unlike quests, diary tasks check your current state at claim time — previous "
+            "training counts. No need to start them first._"
+        ),
+    },
 ]
 
 _GUIDE_BY_ID = {t["id"]: t for t in _GUIDE_TOPICS}
@@ -868,6 +909,115 @@ class GuideView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=300)
         self.add_item(_GuideSelect())
+
+
+# ── Quest / Achievement helpers ───────────────────────────────────────────────
+
+def _get_quest_points(conn, uid: str) -> int:
+    """Return total quest points earned by the player."""
+    rows = conn.execute(
+        "SELECT quest_id FROM quest_completions WHERE user_id = ?", (uid,)
+    ).fetchall()
+    return sum(QUESTS[r["quest_id"]].quest_points for r in rows if r["quest_id"] in QUESTS)
+
+
+def _check_quest_task(conn, uid: str, task) -> tuple[bool, str]:
+    """
+    Check whether a quest task is satisfied.
+    Returns (is_done, progress_description).
+    Returns (True, "") for story-only stages (item quantity == 0).
+    """
+    if task.type == "item":
+        if task.quantity == 0:
+            return True, ""   # Story-only / NPC-visit stage
+        row = conn.execute(
+            "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?",
+            (uid, task.item),
+        ).fetchone()
+        have = row["quantity"] if row else 0
+        item_name = ITEMS[task.item].name if task.item in ITEMS else task.item
+        return have >= task.quantity, f"{have:,}/{task.quantity:,} {item_name}"
+
+    elif task.type == "skill":
+        row = conn.execute(
+            "SELECT xp FROM player_skills WHERE user_id = ? AND skill = ?",
+            (uid, task.skill),
+        ).fetchone()
+        xp = row["xp"] if row else 0
+        lvl = level_from_xp(xp)
+        skill_name = SKILLS[task.skill].display if task.skill in SKILLS else task.skill
+        return lvl >= task.level, f"Level {lvl}/{task.level} {skill_name}"
+
+    elif task.type == "activity":
+        row = conn.execute(
+            "SELECT count FROM activity_counts WHERE user_id = ? AND activity = ?",
+            (uid, task.activity),
+        ).fetchone()
+        have = row["count"] if row else 0
+        act_name = ACTIVITIES[task.activity].name if task.activity in ACTIVITIES else task.activity
+        return have >= task.count, f"{have}/{task.count} {act_name} completions"
+
+    elif task.type == "gold":
+        row = conn.execute(
+            "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = 'gold'",
+            (uid,),
+        ).fetchone()
+        have = row["quantity"] if row else 0
+        return have >= task.gold, f"{have:,}/{task.gold:,} gold"
+
+    elif task.type == "skills_at":
+        rows = conn.execute(
+            "SELECT skill, xp FROM player_skills WHERE user_id = ?", (uid,)
+        ).fetchall()
+        qualifying = sum(1 for r in rows if level_from_xp(r["xp"]) >= task.level)
+        return qualifying >= task.count, f"{qualifying}/{task.count} skills at level {task.level}+"
+
+    elif task.type == "quest_points":
+        qp = _get_quest_points(conn, uid)
+        return qp >= task.count, f"{qp}/{task.count} quest points"
+
+    return False, "Unknown task type"
+
+
+def _check_achievement_task(conn, uid: str, task) -> tuple[bool, str]:
+    """Check whether an achievement task is satisfied."""
+    if task.type == "skill":
+        row = conn.execute(
+            "SELECT xp FROM player_skills WHERE user_id = ? AND skill = ?",
+            (uid, task.skill),
+        ).fetchone()
+        xp = row["xp"] if row else 0
+        lvl = level_from_xp(xp)
+        skill_name = SKILLS[task.skill].display if task.skill in SKILLS else task.skill
+        return lvl >= task.level, f"Level {lvl}/{task.level} {skill_name}"
+
+    elif task.type == "activity":
+        row = conn.execute(
+            "SELECT count FROM activity_counts WHERE user_id = ? AND activity = ?",
+            (uid, task.activity),
+        ).fetchone()
+        have = row["count"] if row else 0
+        act_name = ACTIVITIES[task.activity].name if task.activity in ACTIVITIES else task.activity
+        return have >= task.count, f"{have}/{task.count} {act_name} completions"
+
+    elif task.type == "item":
+        row = conn.execute(
+            "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?",
+            (uid, task.item),
+        ).fetchone()
+        have = row["quantity"] if row else 0
+        item_name = ITEMS[task.item].name if task.item in ITEMS else task.item
+        return have >= task.quantity, f"{have:,}/{task.quantity:,} {item_name}"
+
+    elif task.type == "gold":
+        row = conn.execute(
+            "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = 'gold'",
+            (uid,),
+        ).fetchone()
+        have = row["quantity"] if row else 0
+        return have >= task.gold, f"{have:,}/{task.gold:,} gold"
+
+    return False, "Unknown task type"
 
 
 # ── Cog ──────────────────────────────────────────────────────────────────────
@@ -1063,6 +1213,11 @@ class MMO(commands.GroupCog, name="mmo"):
                         xp, loot = _apply_food_penalty(xp, loot, fr)
                     _apply_rewards(conn, uid, existing["skill"], xp, loot, consumed)
                     _tick_contracts(conn, uid, loot)
+                    conn.execute(
+                        "INSERT INTO activity_counts (user_id, activity, count) VALUES (?, ?, 1) "
+                        "ON CONFLICT (user_id, activity) DO UPDATE SET count = count + 1",
+                        (uid, existing["action"]),
+                    )
                     prev_name = prev_act.name if prev_act else existing["action"]
                     top_loot = sorted(loot.items(), key=lambda kv: kv[1], reverse=True)[:3]
                     loot_str = ", ".join(
@@ -1173,6 +1328,11 @@ class MMO(commands.GroupCog, name="mmo"):
 
             _apply_rewards(conn, uid, act_row["skill"], xp_gained, loot, {k: v for k, v in consumed.items() if k not in food_consumed})
             completed_contracts = _tick_contracts(conn, uid, loot)
+            conn.execute(
+                "INSERT INTO activity_counts (user_id, activity, count) VALUES (?, ?, 1) "
+                "ON CONFLICT (user_id, activity) DO UPDATE SET count = count + 1",
+                (uid, act_row["action"]),
+            )
 
             if knocked_out:
                 # Activity ends — delete the row so the player must retrain
@@ -3032,6 +3192,512 @@ class MMO(commands.GroupCog, name="mmo"):
             for itm in ITEMS.values()
             if itm.id != "gold" and itm.value > 1 and current.lower() in itm.name.lower()
         ][:25]
+
+    # ── /mmo quest ───────────────────────────────────────────────────────────
+
+    quest_group = app_commands.Group(
+        name="quest",
+        description="Browse and advance quests.",
+    )
+
+    @quest_group.command(name="list", description="Browse all quests and your progress.")
+    async def quest_list(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+            completed = {r["quest_id"] for r in conn.execute(
+                "SELECT quest_id FROM quest_completions WHERE user_id = ?", (uid,)
+            ).fetchall()}
+            in_progress = {r["quest_id"] for r in conn.execute(
+                "SELECT quest_id FROM quest_progress WHERE user_id = ?", (uid,)
+            ).fetchall()}
+            qp = _get_quest_points(conn, uid)
+        finally:
+            conn.close()
+
+        total_qp = sum(q.quest_points for q in QUESTS.values())
+        embed = discord.Embed(
+            title="Quests",
+            description=f"**{qp}/{total_qp}** quest points earned",
+            color=MMO_COLOR,
+        )
+        for tier in TIERS:
+            lines = []
+            for q in QUESTS.values():
+                if q.tier != tier:
+                    continue
+                if q.id in completed:
+                    status = "✅"
+                elif q.id in in_progress:
+                    status = "🔄"
+                else:
+                    status = "⬜"
+                lines.append(f"{status} {q.emoji} **{q.name}** — _{q.description}_")
+            if lines:
+                embed.add_field(
+                    name=f"{TIER_EMOJI[tier]} {tier.capitalize()}",
+                    value="\n".join(lines),
+                    inline=False,
+                )
+        embed.set_footer(text="/mmo quest view <name> for details · /mmo quest advance <name> to progress")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @quest_group.command(name="view", description="View a quest's details and your progress.")
+    @app_commands.describe(quest="Quest to view")
+    async def quest_view(self, interaction: discord.Interaction, quest: str):
+        if quest not in QUESTS:
+            await interaction.response.send_message("Unknown quest. Use `/mmo quest list` to see all quests.", ephemeral=True)
+            return
+        q = QUESTS[quest]
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+            completed_quests = {r["quest_id"] for r in conn.execute(
+                "SELECT quest_id FROM quest_completions WHERE user_id = ?", (uid,)
+            ).fetchall()}
+            progress_row = conn.execute(
+                "SELECT stage FROM quest_progress WHERE user_id = ? AND quest_id = ?",
+                (uid, quest),
+            ).fetchone()
+            task_checks = [_check_quest_task(conn, uid, s.task) for s in q.stages]
+            prereq_done = {p: p in completed_quests for p in q.prereqs}
+        finally:
+            conn.close()
+
+        color = TIER_COLOR.get(q.tier, 0x8B6FAE)
+        embed = discord.Embed(
+            title=f"{q.emoji} {q.name}",
+            description=q.description,
+            color=color,
+        )
+        embed.add_field(name="Tier", value=q.tier.capitalize(), inline=True)
+        embed.add_field(name="Quest Points", value=str(q.quest_points), inline=True)
+
+        if q.prereqs:
+            prereq_lines = [
+                f"{'✅' if prereq_done[p] else '❌'} {QUESTS[p].name if p in QUESTS else p}"
+                for p in q.prereqs
+            ]
+            embed.add_field(name="Prerequisites", value="\n".join(prereq_lines), inline=False)
+
+        if quest in completed_quests:
+            embed.add_field(name="Status", value="✅ **Completed**", inline=False)
+        elif progress_row is not None:
+            stage_idx = progress_row["stage"]
+            embed.add_field(
+                name="Status",
+                value=f"🔄 In Progress — Stage {stage_idx + 1}/{len(q.stages)}",
+                inline=False,
+            )
+            current_stage = q.stages[stage_idx]
+            embed.add_field(
+                name="Current Objective",
+                value=f"*{current_stage.story}*\n\n**Task:** {current_stage.task.label}",
+                inline=False,
+            )
+            done, progress = task_checks[stage_idx]
+            if not done and progress:
+                embed.add_field(name="Progress", value=progress, inline=False)
+        else:
+            embed.add_field(name="Status", value="⬜ Not Started", inline=False)
+
+        # Task overview (skip story-only stages)
+        task_lines = []
+        for stage, (done, _) in zip(q.stages, task_checks):
+            if stage.task.type == "item" and stage.task.quantity == 0:
+                continue
+            task_lines.append(f"{'✅' if done else '⬜'} {stage.task.label}")
+        if task_lines:
+            embed.add_field(name="All Tasks", value="\n".join(task_lines), inline=False)
+
+        reward_lines = []
+        if q.reward_gold:
+            reward_lines.append(f"+{q.reward_gold}g")
+        for skill, xp in q.reward_xp:
+            skill_name = SKILLS[skill].display if skill in SKILLS else skill
+            reward_lines.append(f"+{xp:,} {skill_name} XP")
+        for item_id, qty in q.reward_items:
+            item_name = ITEMS[item_id].name if item_id in ITEMS else item_id
+            reward_lines.append(f"+{qty} {item_name}")
+        reward_lines.append(f"+{q.quest_points} quest point{'s' if q.quest_points != 1 else ''}")
+        embed.add_field(name="Rewards", value="\n".join(reward_lines), inline=False)
+
+        embed.set_footer(text="Use /mmo quest advance to start or progress this quest.")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @quest_view.autocomplete("quest")
+    async def quest_view_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=q.name, value=q.id)
+            for q in QUESTS.values()
+            if current.lower() in q.name.lower()
+        ][:25]
+
+    @quest_group.command(name="advance", description="Start or advance a quest.")
+    @app_commands.describe(quest="Quest to work on")
+    async def quest_advance(self, interaction: discord.Interaction, quest: str):
+        if quest not in QUESTS:
+            await interaction.response.send_message("Unknown quest. Use `/mmo quest list` to see all quests.", ephemeral=True)
+            return
+        q = QUESTS[quest]
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+
+            if conn.execute(
+                "SELECT 1 FROM quest_completions WHERE user_id = ? AND quest_id = ?",
+                (uid, quest),
+            ).fetchone():
+                await interaction.response.send_message(
+                    f"**{q.name}** is already complete. ✅", ephemeral=True
+                )
+                return
+
+            completed_quests = {r["quest_id"] for r in conn.execute(
+                "SELECT quest_id FROM quest_completions WHERE user_id = ?", (uid,)
+            ).fetchall()}
+
+            missing_prereqs = [
+                QUESTS[p].name for p in q.prereqs if p not in completed_quests
+            ]
+            if missing_prereqs:
+                prereq_list = "\n".join(f"• {n}" for n in missing_prereqs)
+                await interaction.response.send_message(
+                    f"You need to complete these quests first:\n{prereq_list}", ephemeral=True
+                )
+                return
+
+            progress_row = conn.execute(
+                "SELECT stage FROM quest_progress WHERE user_id = ? AND quest_id = ?",
+                (uid, quest),
+            ).fetchone()
+            now = utcnow().timestamp()
+            color = TIER_COLOR.get(q.tier, 0x8B6FAE)
+
+            if progress_row is None:
+                # Start the quest
+                conn.execute(
+                    "INSERT INTO quest_progress (user_id, quest_id, stage, started_at) VALUES (?, ?, 0, ?)",
+                    (uid, quest, now),
+                )
+                conn.commit()
+                stage0 = q.stages[0]
+                embed = discord.Embed(
+                    title=f"{q.emoji} {q.name} — Begun",
+                    description=stage0.story,
+                    color=color,
+                )
+                embed.add_field(name="Objective", value=stage0.task.label, inline=False)
+                embed.set_footer(text="Use /mmo quest advance again when the objective is complete.")
+                await interaction.response.send_message(embed=embed)
+                return
+
+            stage_idx = progress_row["stage"]
+            current_stage = q.stages[stage_idx]
+            task = current_stage.task
+            done, progress = _check_quest_task(conn, uid, task)
+
+            if not done:
+                embed = discord.Embed(
+                    title=f"{q.emoji} {q.name} — Stage {stage_idx + 1}/{len(q.stages)}",
+                    description=current_stage.story,
+                    color=color,
+                )
+                embed.add_field(name="Objective", value=task.label, inline=False)
+                embed.add_field(name="Progress", value=progress, inline=False)
+                embed.set_footer(text="Complete the objective and use /mmo quest advance again.")
+                await interaction.response.send_message(embed=embed, ephemeral=True)
+                return
+
+            # Task done — consume items if required
+            if task.type == "item" and task.consumed and task.quantity > 0:
+                conn.execute(
+                    "UPDATE inventory SET quantity = MAX(0, quantity - ?) "
+                    "WHERE user_id = ? AND item_id = ?",
+                    (task.quantity, uid, task.item),
+                )
+
+            next_idx = stage_idx + 1
+
+            if next_idx >= len(q.stages):
+                # All stages complete — grant rewards and mark done
+                conn.execute(
+                    "INSERT INTO quest_completions (user_id, quest_id, completed_at) VALUES (?, ?, ?)",
+                    (uid, quest, now),
+                )
+                conn.execute(
+                    "DELETE FROM quest_progress WHERE user_id = ? AND quest_id = ?",
+                    (uid, quest),
+                )
+                for skill, xp in q.reward_xp:
+                    _add_xp(conn, uid, skill, xp)
+                for item_id, qty in q.reward_items:
+                    _add_item(conn, uid, item_id, qty)
+                if q.reward_gold:
+                    _add_item(conn, uid, "gold", q.reward_gold)
+                conn.commit()
+
+                embed = discord.Embed(
+                    title=f"{q.emoji} {q.name} — Quest Complete!",
+                    description=q.completion_text,
+                    color=color,
+                )
+                reward_lines = []
+                if q.reward_gold:
+                    reward_lines.append(f"+{q.reward_gold}g")
+                for skill, xp in q.reward_xp:
+                    skill_name = SKILLS[skill].display if skill in SKILLS else skill
+                    reward_lines.append(f"+{xp:,} {skill_name} XP")
+                for item_id, qty in q.reward_items:
+                    item_name = ITEMS[item_id].name if item_id in ITEMS else item_id
+                    reward_lines.append(f"+{qty} {item_name}")
+                reward_lines.append(f"+{q.quest_points} quest point{'s' if q.quest_points != 1 else ''}")
+                embed.add_field(name="Rewards", value="\n".join(reward_lines), inline=False)
+                embed.set_footer(text="Use /mmo quest list to find your next adventure.")
+                await interaction.response.send_message(embed=embed)
+                return
+
+            # Advance to next stage
+            conn.execute(
+                "UPDATE quest_progress SET stage = ? WHERE user_id = ? AND quest_id = ?",
+                (next_idx, uid, quest),
+            )
+            conn.commit()
+
+            next_stage = q.stages[next_idx]
+            embed = discord.Embed(
+                title=f"{q.emoji} {q.name} — Stage {next_idx + 1}/{len(q.stages)}",
+                description=next_stage.story,
+                color=color,
+            )
+            embed.add_field(name="Objective", value=next_stage.task.label, inline=False)
+            embed.set_footer(text="Use /mmo quest advance again when ready.")
+            await interaction.response.send_message(embed=embed)
+        finally:
+            conn.close()
+
+    @quest_advance.autocomplete("quest")
+    async def quest_advance_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=q.name, value=q.id)
+            for q in QUESTS.values()
+            if current.lower() in q.name.lower()
+        ][:25]
+
+    # ── /mmo achievements ────────────────────────────────────────────────────
+
+    achievements_group = app_commands.Group(
+        name="achievements",
+        description="Achievement diaries — complete sets of tasks for rewards.",
+    )
+
+    @achievements_group.command(name="list", description="Browse all achievement diaries and your progress.")
+    async def achievements_list(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+            claimed = {(r["diary_id"], r["tier"]) for r in conn.execute(
+                "SELECT diary_id, tier FROM achievement_completions WHERE user_id = ?", (uid,)
+            ).fetchall()}
+            diary_progress: dict[str, dict[str, tuple[list[bool], bool]]] = {}
+            for diary in DIARIES.values():
+                diary_progress[diary.id] = {}
+                for tier_obj in diary.tiers:
+                    tasks_done = [_check_achievement_task(conn, uid, t)[0] for t in tier_obj.tasks]
+                    diary_progress[diary.id][tier_obj.name] = (tasks_done, all(tasks_done))
+        finally:
+            conn.close()
+
+        embed = discord.Embed(
+            title="Achievement Diaries",
+            description="Complete all tasks in a tier, then `/mmo achievements claim` for the reward.",
+            color=MMO_COLOR,
+        )
+        for diary in DIARIES.values():
+            lines = []
+            for tier_obj in diary.tiers:
+                tasks_done, all_done = diary_progress[diary.id][tier_obj.name]
+                is_claimed = (diary.id, tier_obj.name) in claimed
+                done_count = sum(tasks_done)
+                total = len(tasks_done)
+                if is_claimed:
+                    lines.append(f"✅ **{tier_obj.name}**")
+                elif all_done:
+                    lines.append(f"🎁 **{tier_obj.name}** — Ready!")
+                else:
+                    lines.append(f"⬜ **{tier_obj.name}** — {done_count}/{total}")
+            embed.add_field(
+                name=f"{diary.emoji} {diary.name}",
+                value="\n".join(lines),
+                inline=True,
+            )
+        embed.set_footer(text="/mmo achievements view <diary> for task details · /mmo achievements claim <diary> <tier>")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @achievements_group.command(name="view", description="View detailed task progress for a diary.")
+    @app_commands.describe(diary="Which diary to view")
+    async def achievements_view(self, interaction: discord.Interaction, diary: str):
+        if diary not in DIARIES:
+            await interaction.response.send_message("Unknown diary.", ephemeral=True)
+            return
+        d = DIARIES[diary]
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+            claimed_tiers = {r["tier"] for r in conn.execute(
+                "SELECT tier FROM achievement_completions WHERE user_id = ? AND diary_id = ?",
+                (uid, diary),
+            ).fetchall()}
+            tier_data = []
+            for tier_obj in d.tiers:
+                task_results = [_check_achievement_task(conn, uid, t) for t in tier_obj.tasks]
+                tier_data.append((tier_obj, task_results))
+        finally:
+            conn.close()
+
+        embed = discord.Embed(
+            title=f"{d.emoji} {d.name}",
+            description=d.description,
+            color=MMO_COLOR,
+        )
+        for tier_obj, task_results in tier_data:
+            is_claimed = tier_obj.name in claimed_tiers
+            all_done = all(done for done, _ in task_results)
+            done_count = sum(1 for done, _ in task_results if done)
+
+            if is_claimed:
+                status = "✅ Claimed"
+            elif all_done:
+                status = "🎁 Ready to claim!"
+            else:
+                status = f"{done_count}/{len(task_results)} tasks done"
+
+            task_lines = []
+            for task, (done, progress) in zip(tier_obj.tasks, task_results):
+                mark = "✅" if done else "❌"
+                line = f"{mark} {task.label}"
+                if not done and progress:
+                    line += f" *(_{progress}_)*"
+                task_lines.append(line)
+
+            embed.add_field(
+                name=f"**{tier_obj.name}** — {status}",
+                value="\n".join(task_lines),
+                inline=False,
+            )
+        embed.set_footer(text="Use /mmo achievements claim <diary> <tier> to collect rewards.")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @achievements_view.autocomplete("diary")
+    async def achievements_view_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=d.name, value=d.id)
+            for d in DIARIES.values()
+            if current.lower() in d.name.lower()
+        ][:25]
+
+    @achievements_group.command(name="claim", description="Claim rewards for a completed diary tier.")
+    @app_commands.describe(diary="Which diary", tier="Which tier (Easy/Medium/Hard/Elite)")
+    async def achievements_claim(self, interaction: discord.Interaction, diary: str, tier: str):
+        if diary not in DIARIES:
+            await interaction.response.send_message("Unknown diary.", ephemeral=True)
+            return
+        d = DIARIES[diary]
+        tier_obj = next((t for t in d.tiers if t.name.lower() == tier.lower()), None)
+        if not tier_obj:
+            await interaction.response.send_message(
+                "Unknown tier. Options: Easy, Medium, Hard, Elite", ephemeral=True
+            )
+            return
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+            if conn.execute(
+                "SELECT 1 FROM achievement_completions WHERE user_id = ? AND diary_id = ? AND tier = ?",
+                (uid, diary, tier_obj.name),
+            ).fetchone():
+                await interaction.response.send_message(
+                    f"You've already claimed **{d.name} — {tier_obj.name}**.", ephemeral=True
+                )
+                return
+            task_results = [_check_achievement_task(conn, uid, t) for t in tier_obj.tasks]
+            incomplete = [t.label for t, (done, _) in zip(tier_obj.tasks, task_results) if not done]
+            if incomplete:
+                await interaction.response.send_message(
+                    "Still needed:\n" + "\n".join(f"• {l}" for l in incomplete), ephemeral=True
+                )
+                return
+            now = utcnow().timestamp()
+            conn.execute(
+                "INSERT INTO achievement_completions (user_id, diary_id, tier, completed_at) VALUES (?, ?, ?, ?)",
+                (uid, diary, tier_obj.name, now),
+            )
+            for skill, xp in tier_obj.reward_xp:
+                _add_xp(conn, uid, skill, xp)
+            if tier_obj.reward_gold:
+                _add_item(conn, uid, "gold", tier_obj.reward_gold)
+            for item_id, qty in tier_obj.reward_items:
+                _add_item(conn, uid, item_id, qty)
+            conn.commit()
+        finally:
+            conn.close()
+
+        embed = discord.Embed(
+            title=f"{d.emoji} {d.name} — {tier_obj.name} Complete!",
+            description=f"You've completed all {tier_obj.name} tasks in the {d.name}.",
+            color=MMO_COLOR,
+        )
+        reward_lines = []
+        if tier_obj.reward_gold:
+            reward_lines.append(f"+{tier_obj.reward_gold}g")
+        for skill, xp in tier_obj.reward_xp:
+            skill_name = SKILLS[skill].display if skill in SKILLS else skill
+            reward_lines.append(f"+{xp:,} {skill_name} XP")
+        for item_id, qty in tier_obj.reward_items:
+            item_name = ITEMS[item_id].name if item_id in ITEMS else item_id
+            reward_lines.append(f"+{qty} {item_name}")
+        embed.add_field(name="Rewards Collected", value="\n".join(reward_lines), inline=False)
+        await interaction.response.send_message(embed=embed)
+
+    @achievements_claim.autocomplete("diary")
+    async def achievements_claim_diary_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=d.name, value=d.id)
+            for d in DIARIES.values()
+            if current.lower() in d.name.lower()
+        ][:25]
+
+    @achievements_claim.autocomplete("tier")
+    async def achievements_claim_tier_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=t, value=t)
+            for t in ("Easy", "Medium", "Hard", "Elite")
+            if current.lower() in t.lower()
+        ]
 
     # ── Town events background task ───────────────────────────────────────────
 

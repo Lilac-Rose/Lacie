@@ -44,6 +44,7 @@ COG_FOLDERS = [
     "mail",
     "anniversary",
     "qotd",
+    "mmo",
 ]
 
 # --- Bot setup ---
@@ -69,8 +70,9 @@ async def load_cogs(folder: str):
     previously loaded, then skips). Uses reload_extension when a module is
     already registered so hot-reloading works without a full restart.
     """
-    non_cog_files = {"add_xp.py", "database.py", "utils.py", "__init__.py", "groups.py", "loader.py", "constants.py", "odds.py"}
-    disabled_cogs = {"archipelago_monitor.py"}
+    non_cog_files = {"add_xp.py", "database.py", "utils.py", "__init__.py", "groups.py", "loader.py", "constants.py", "odds.py",
+                     "activities.py", "achievements.py", "factions.py", "flavor.py", "items.py", "origins.py", "quests.py", "skills.py", "sprites.py", "recipes.py"}
+    disabled_cogs = set()
     for file in glob.glob(f"{folder}/*.py"):
         filename = os.path.basename(file)
         if filename in non_cog_files:
