@@ -29,6 +29,7 @@ class Activity:
     loot_table: tuple[Drop, ...] = field(default_factory=tuple)
     tool_req: Optional[str] = None
     consumes: tuple[tuple[str, int], ...] = ()  # (item_id, qty_per_hour) consumed on collect
+    food_per_hour: float = 0.0  # Food items consumed per hour (combat activities only)
 
 
 def drop(item_id, min_qty, max_qty, chance) -> Drop:
@@ -212,27 +213,33 @@ ACTIVITIES: dict[str, Activity] = {a.id: a for a in [
     # ── Combat ────────────────────────────────────────────────────────────────
     Activity("marsh_slimes",   "Marsh Slimes",        "swordplay",   xp_per_hour=800,  level_req=1,
              description="Weak creatures lurking in the settlement's marsh.",
-             loot_table=(drop("bones", 10, 25, 1.0), drop("gold", 5, 20, 1.0))),
+             loot_table=(drop("bones", 10, 25, 1.0), drop("gold", 5, 20, 1.0)),
+             food_per_hour=0.5),
 
     Activity("goblin_camp",    "Goblin Camp",         "swordplay",   xp_per_hour=1400, level_req=5,
              description="A disorganised goblin camp on the outskirts.",
-             loot_table=(drop("bones", 15, 30, 1.0), drop("gold", 15, 50, 1.0), drop("bronze_arrows", 5, 20, 0.6))),
+             loot_table=(drop("bones", 15, 30, 1.0), drop("gold", 15, 50, 1.0), drop("bronze_arrows", 5, 20, 0.6)),
+             food_per_hour=0.5),
 
     Activity("wolf_pack",      "Wolf Pack",           "swordplay",   xp_per_hour=2200, level_req=15,
              description="Wolves prowling the northern treeline.",
-             loot_table=(drop("bones", 12, 25, 1.0), drop("gold", 30, 80, 1.0))),
+             loot_table=(drop("bones", 12, 25, 1.0), drop("gold", 30, 80, 1.0)),
+             food_per_hour=0.75),
 
     Activity("bandit_ruins",   "Bandit Ruins",        "swordplay",   xp_per_hour=3500, level_req=30,
              description="Organised bandits who've claimed the old ruins.",
-             loot_table=(drop("bones", 10, 20, 1.0), drop("gold", 60, 150, 1.0), drop("iron_arrows", 5, 15, 0.5), drop("steel_arrows", 2, 8, 0.3))),
+             loot_table=(drop("bones", 10, 20, 1.0), drop("gold", 60, 150, 1.0), drop("iron_arrows", 5, 15, 0.5), drop("steel_arrows", 2, 8, 0.3)),
+             food_per_hour=1.0),
 
     Activity("lesser_fiends",  "Lesser Fiends",       "swordplay",   xp_per_hour=5500, level_req=50,
              description="Fiends that crawl out of the volcanic fissures at night.",
-             loot_table=(drop("big_bones", 8, 18, 1.0), drop("gold", 100, 250, 1.0), drop("mithril_arrows", 2, 8, 0.4))),
+             loot_table=(drop("big_bones", 8, 18, 1.0), drop("gold", 100, 250, 1.0), drop("mithril_arrows", 2, 8, 0.4)),
+             food_per_hour=1.5),
 
     Activity("greater_fiends", "Greater Fiends",      "swordplay",   xp_per_hour=8000, level_req=70,
              description="Heavily armoured fiends from deep below.",
-             loot_table=(drop("big_bones", 6, 14, 1.0), drop("gold", 200, 500, 1.0), drop("adamant_arrows", 2, 6, 0.3), drop("rune_arrows", 1, 3, 0.1))),
+             loot_table=(drop("big_bones", 6, 14, 1.0), drop("gold", 200, 500, 1.0), drop("adamant_arrows", 2, 6, 0.3), drop("rune_arrows", 1, 3, 0.1)),
+             food_per_hour=2.0),
 
     # ── Guard (defensive combat) ──────────────────────────────────────────────
     Activity("guard_drills",    "Guard Drills",        "guard",       xp_per_hour=700,  level_req=1,
@@ -241,19 +248,23 @@ ACTIVITIES: dict[str, Activity] = {a.id: a for a in [
 
     Activity("wolf_stalkers",   "Wolf Stalkers",       "guard",       xp_per_hour=1800, level_req=15,
              description="Taking hits from wolves to toughen up.",
-             loot_table=(drop("bones", 10, 22, 1.0), drop("gold", 20, 60, 0.6))),
+             loot_table=(drop("bones", 10, 22, 1.0), drop("gold", 20, 60, 0.6)),
+             food_per_hour=0.75),
 
     Activity("ruins_holdout",   "Ruins Holdout",       "guard",       xp_per_hour=2800, level_req=30,
              description="Holding a defensive position in the bandit ruins.",
-             loot_table=(drop("bones", 8, 18, 1.0), drop("gold", 50, 120, 0.7))),
+             loot_table=(drop("bones", 8, 18, 1.0), drop("gold", 50, 120, 0.7)),
+             food_per_hour=1.0),
 
     Activity("fiend_warden",    "Fiend Warden",        "guard",       xp_per_hour=4500, level_req=50,
              description="Absorbing fiend strikes to build endurance.",
-             loot_table=(drop("big_bones", 6, 14, 1.0), drop("gold", 80, 200, 0.8))),
+             loot_table=(drop("big_bones", 6, 14, 1.0), drop("gold", 80, 200, 0.8)),
+             food_per_hour=1.5),
 
     Activity("deep_sentinel",   "Deep Sentinel",       "guard",       xp_per_hour=6500, level_req=70,
              description="Standing against the heaviest assault from the depths.",
-             loot_table=(drop("big_bones", 5, 12, 1.0), drop("gold", 160, 400, 0.9))),
+             loot_table=(drop("big_bones", 5, 12, 1.0), drop("gold", 160, 400, 0.9)),
+             food_per_hour=2.0),
 
     # ── Devotion (shrines, prayer) ────────────────────────────────────────────
     Activity("settlement_shrine", "Settlement Shrine", "devotion",    xp_per_hour=500,  level_req=1,
@@ -277,22 +288,26 @@ ACTIVITIES: dict[str, Activity] = {a.id: a for a in [
     Activity("woodland_hunt",    "Woodland Hunt",       "marksmanship", xp_per_hour=1600, level_req=15,
              description="Hunt through the dense woodland from cover.",
              loot_table=(drop("iron_arrows", 8, 20, 0.5), drop("gold", 20, 50, 1.0)),
-             consumes=(("iron_arrows", 25),)),
+             consumes=(("iron_arrows", 25),),
+             food_per_hour=0.5),
 
     Activity("canyon_archer",    "Canyon Archer",       "marksmanship", xp_per_hour=2800, level_req=30,
              description="Long-range shots across the canyon.",
              loot_table=(drop("steel_arrows", 5, 15, 0.5), drop("gold", 50, 120, 1.0)),
-             consumes=(("steel_arrows", 20),)),
+             consumes=(("steel_arrows", 20),),
+             food_per_hour=0.75),
 
     Activity("veil_stalker",     "Veil Stalker",        "marksmanship", xp_per_hour=4500, level_req=50,
              description="Hunt creatures that emerge from the veil.",
              loot_table=(drop("mithril_arrows", 3, 10, 0.5), drop("gold", 100, 250, 1.0)),
-             consumes=(("mithril_arrows", 15),)),
+             consumes=(("mithril_arrows", 15),),
+             food_per_hour=1.0),
 
     Activity("sky_archer",       "Sky Archer",          "marksmanship", xp_per_hour=7000, level_req=70,
              description="Bring down aerial targets high above the settlement.",
              loot_table=(drop("adamant_arrows", 2, 7, 0.4), drop("gold", 200, 500, 1.0)),
-             consumes=(("adamant_arrows", 10),)),
+             consumes=(("adamant_arrows", 10),),
+             food_per_hour=1.5),
 
     # ── Spellcraft ────────────────────────────────────────────────────────────
     Activity("cantrip_study",    "Cantrip Study",       "spellcraft",   xp_per_hour=600,  level_req=1,
@@ -302,22 +317,26 @@ ACTIVITIES: dict[str, Activity] = {a.id: a for a in [
     Activity("fire_conjuring",   "Fire Conjuring",      "spellcraft",   xp_per_hour=1500, level_req=15,
              description="Channel fire magic against settlement threats.",
              loot_table=(drop("fire_rune", 5, 12, 0.5), drop("gold", 25, 60, 1.0)),
-             consumes=(("fire_rune", 20),)),
+             consumes=(("fire_rune", 20),),
+             food_per_hour=0.5),
 
     Activity("storm_channeling", "Storm Channeling",    "spellcraft",   xp_per_hour=2800, level_req=35,
              description="Direct storm energy through precise spellwork.",
              loot_table=(drop("air_rune", 4, 10, 0.5), drop("gold", 60, 150, 1.0)),
-             consumes=(("air_rune", 18),)),
+             consumes=(("air_rune", 18),),
+             food_per_hour=0.75),
 
     Activity("earth_binding",    "Earth Binding",       "spellcraft",   xp_per_hour=4500, level_req=55,
              description="Bind enemies with ancient earth magic.",
              loot_table=(drop("earth_rune", 3, 8, 0.5), drop("gold", 120, 300, 1.0)),
-             consumes=(("earth_rune", 15),)),
+             consumes=(("earth_rune", 15),),
+             food_per_hour=1.0),
 
     Activity("arcane_surge",     "Arcane Surge",        "spellcraft",   xp_per_hour=7000, level_req=75,
              description="Unleash raw arcane energy in the most dangerous areas.",
              loot_table=(drop("water_rune", 2, 6, 0.5), drop("gold", 250, 600, 1.0)),
-             consumes=(("fire_rune", 10), ("air_rune", 10))),
+             consumes=(("fire_rune", 10), ("air_rune", 10)),
+             food_per_hour=1.5),
 
     # ── Lore ──────────────────────────────────────────────────────────────────
     Activity("rune_study",       "Rune Study",          "lore",         xp_per_hour=400,  level_req=1,

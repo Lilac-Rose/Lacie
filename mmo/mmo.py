@@ -271,6 +271,10 @@ def _calculate_rewards(act_row, faction_id: str | None = None, conn=None) -> tup
         if qty > 0:
             loot[drop.item_id] = loot.get(drop.item_id, 0) + qty
 
+    # Thornwall perk: combat activities drop 15% more gold
+    if faction_id == "thornwall" and act_row["skill"] in COMBAT_SKILLS and "gold" in loot:
+        loot["gold"] = int(loot["gold"] * 1.15)
+
     consumed: dict[str, int] = {}
     for item_id, qty_per_hour in act.consumes:
         qty = int(hours * qty_per_hour)
@@ -288,6 +292,61 @@ def _time_str(hours: float) -> str:
     if h:
         return f"{h}h"
     return f"{m}m"
+
+
+def _consume_food_for_combat(conn, uid: str, food_per_hour: float, hours: float) -> tuple[dict[str, int], float]:
+    """
+    Consume food from inventory for a combat activity.
+    Returns (food_consumed dict, fed_ratio) where fed_ratio is 0.0–1.0.
+    Unfed hours give 50% XP/loot (fed_ratio < 1.0 means some hours lacked food).
+    Food is used best-first by heal value.
+    """
+    if food_per_hour <= 0:
+        return {}, 1.0
+
+    food_needed = max(1, round(hours * food_per_hour))
+
+    # Collect all food items in inventory, sorted best-first
+    food_items_sorted = sorted(
+        [(iid, itm) for iid, itm in ITEMS.items() if itm.heals > 0],
+        key=lambda x: x[1].heals,
+        reverse=True,
+    )
+
+    consumed: dict[str, int] = {}
+    total_consumed = 0
+
+    for item_id, _ in food_items_sorted:
+        if total_consumed >= food_needed:
+            break
+        row = conn.execute(
+            "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?",
+            (uid, item_id),
+        ).fetchone()
+        if not row or row["quantity"] <= 0:
+            continue
+        can_take = min(row["quantity"], food_needed - total_consumed)
+        consumed[item_id] = can_take
+        total_consumed += can_take
+
+    for item_id, qty in consumed.items():
+        conn.execute(
+            "UPDATE inventory SET quantity = quantity - ? WHERE user_id = ? AND item_id = ?",
+            (qty, uid, item_id),
+        )
+
+    fed_ratio = min(total_consumed, food_needed) / food_needed if food_needed > 0 else 1.0
+    return consumed, fed_ratio
+
+
+def _apply_food_penalty(xp: int, loot: dict[str, int], fed_ratio: float) -> tuple[int, dict[str, int]]:
+    """Scale xp/loot down for the unfed portion of a combat session (50% penalty for unfed hours)."""
+    if fed_ratio >= 1.0:
+        return xp, loot
+    multiplier = 0.5 + 0.5 * fed_ratio
+    new_xp = int(xp * multiplier)
+    new_loot = {k: max(1, int(v * multiplier)) for k, v in loot.items()}
+    return new_xp, new_loot
 
 
 # ── Character creation UI ────────────────────────────────────────────────────
@@ -595,18 +654,21 @@ _GUIDE_TOPICS: list[dict] = [
         "body": (
             "**1. Create your character**\n"
             "`/mmo start` — fill in a name, appearance, and backstory, then pick an Origin.\n"
-            "Origins give different starting items and flavour:\n"
-            "• **Wanderer** — balanced, modest starting gear\n"
-            "• **Scholar** — small XP bonuses\n"
-            "• **Outcast** — scrappy, with extra gold\n\n"
+            "• 🧭 **Wanderer** — balanced, modest starting gear\n"
+            "• ⚒️ **Ironhand** — crafting materials, forge-ready\n"
+            "• ⚔️ **Bladesworn** — bronze sword, combat basics\n"
+            "• 📜 **Inkscribe** — herbs and knowledge\n"
+            "• 🎣 **Tidecaller** — fishing supplies\n"
+            "• 🌑 **Veilborn** — runes and enchanted cloth\n"
+            "You can change your origin later with `/mmo origin` for 500 gold.\n\n"
             "**2. Choose a faction**\n"
-            "`/mmo faction join <name>` — factions give a **1.2× XP bonus** to their linked skills.\n"
-            "• ⚔️ **Thornwall** — Swordplay, Guard, Endurance\n"
-            "• 📖 **Ashveil** — Smithing, Alchemy, Lore\n"
-            "• 🧭 **Dustroad** — Foraging, Prospecting, Angling, Commerce\n\n"
+            "`/mmo faction join <name>` — each gives a **1.2× XP bonus** to linked skills plus a unique perk.\n"
+            "• ⚔️ **Thornwall** — Swordplay, Marksmanship, Spellcraft, Guard\n"
+            "• 📖 **Ashveil** — Smithing, Alchemy, Tailoring, Lore\n"
+            "• 🧭 **Dustroad** — Foraging, Prospecting, Angling, Trapping, Commerce\n\n"
             "**3. Start training**\n"
             "`/mmo train <skill> <activity>` — set your character working.\n"
-            "Time passes offline. Come back and use `/mmo collect` to bank your progress."
+            "Time passes offline. Use `/mmo collect` to bank your progress."
         ),
     },
     {
@@ -625,7 +687,9 @@ _GUIDE_TOPICS: list[dict] = [
             "`/mmo stop` — ends your current activity and collects partial progress.\n\n"
             "**Checking in**\n"
             "`/mmo status` — see your character, current activity, and time elapsed.\n"
-            "`/mmo skills` — see all your skill levels at once."
+            "`/mmo skills` — see all your skill levels at once.\n\n"
+            "**Contracts**\n"
+            "`/mmo contracts` — view your 3 daily bounties. Auto-tracked as you collect."
         ),
     },
     {
@@ -635,12 +699,14 @@ _GUIDE_TOPICS: list[dict] = [
         "title": "Gathering Skills",
         "body": (
             "Gathering skills produce raw materials for processing and trade.\n\n"
-            "🌲 **Foraging** — chop trees for logs (scrub → magic)\n"
-            "⛏️ **Prospecting** — mine ore: copper, tin, iron, coal, gold, mithril, adamant, rune\n"
-            "🎣 **Angling** — catch fish: shrimp, trout, salmon, tuna, lobster, swordfish, shark\n"
-            "🏹 **Trapping** — hunt creatures for bones and big bones\n\n"
-            "Raw materials can be sold on the market or used in processing activities.\n"
-            "Bones and big bones are used to train **Devotion**."
+            "🌲 **Foraging** — chop trees for logs (scrub → magic). Used by Carpentry and Smithing.\n"
+            "⛏️ **Prospecting** — mine ore: copper, tin, iron, coal, gold, mithril, adamant, rune.\n"
+            "🎣 **Angling** — catch raw fish for Alchemy to cook into food.\n"
+            "🏹 **Trapping** — hunt creatures for bones, big bones, hides, and herbs.\n"
+            "  • **Bones** → train Devotion at shrines\n"
+            "  • **Hides** → Tailoring crafts leather and dragonhide armour\n"
+            "  • **Herbs** → Alchemy brews healing potions\n\n"
+            "Raw materials can be sold on the market or used in processing activities."
         ),
     },
     {
@@ -649,15 +715,16 @@ _GUIDE_TOPICS: list[dict] = [
         "emoji": "🔥",
         "title": "Processing Skills",
         "body": (
-            "Processing skills turn raw materials into finished goods. They **consume items** as they run.\n\n"
-            "🍳 **Alchemy** — cook raw fish into food _(heals HP in combat events)_\n"
-            "• e.g. `/mmo train alchemy cook_shrimp` consumes raw shrimp each hour\n\n"
-            "⚒️ **Smithing** — two stages:\n"
-            "• **Smelting**: ore → bars _(consumes ore, needs coal for steel+)_\n"
-            "• **Crafting**: bars → weapons and armour via `/mmo craft`\n"
-            "  e.g. `/mmo craft bronze_sword` uses 1 bronze bar\n\n"
-            "Make sure your inventory has enough materials before you start — the activity "
-            "stops early if it runs out."
+            "Processing skills turn raw materials into gear and supplies. They **consume items** as they run.\n\n"
+            "🍳 **Alchemy** — cook raw fish into food (heals in combat); brew healing potions from herbs.\n"
+            "⚒️ **Smithing** — smelt ore into bars, then craft melee gear via `/mmo craft`.\n"
+            "🧵 **Tailoring** — craft ranged armour (leather/dragonhide) and magic robes (enchanted cloth).\n"
+            "  • Hides from Trapping → leather/studded/dragonhide coif, body, chaps\n"
+            "  • Enchanted cloth from Lore → wizard, mystic, arcane robe sets\n"
+            "🪵 **Carpentry** — craft bows (logs → shortbow/oak/willow/yew/magic bow) and staves via `/mmo craft`.\n"
+            "  • Also fletch arrows via training (logs + bars → bronze/iron/steel arrows)\n"
+            "📚 **Lore** — study texts to produce runes (for Spellcraft) and enchanted cloth (for Tailoring).\n\n"
+            "Tip: batch craft with `/mmo craft <recipe> <quantity>` to save clicks."
         ),
     },
     {
@@ -666,15 +733,19 @@ _GUIDE_TOPICS: list[dict] = [
         "emoji": "⚔️",
         "title": "Combat Skills",
         "body": (
-            "Combat activities run idle like gathering, dropping gold and bones.\n\n"
-            "⚔️ **Swordplay** — offensive combat. Trains on creatures from Marsh Slimes (lv 1) to Greater Fiends (lv 70).\n"
-            "🛡️ **Guard** — defensive combat. Same creature areas, trains defence instead.\n"
-            "🙏 **Devotion** — prayer. Trains at shrines by consuming bones.\n"
-            "  • Settlement Shrine (lv 1) — uses regular bones\n"
-            "  • Forest Altar (lv 20) & High Altar (lv 50) — use big bones\n\n"
-            "_Marksmanship and Spellcraft unlock in a future update._\n\n"
-            "**Gear matters** — equip better weapons and armour to prepare for future raids.\n"
-            "`/mmo gear` — see your equipped slots and total bonuses."
+            "Combat activities run idle, dropping gold and bones.\n\n"
+            "⚔️ **Swordplay** — melee. Marsh Slimes (lv 1) → Greater Fiends (lv 70).\n"
+            "🛡️ **Guard** — defensive melee. Guard Drills (lv 1) → Deep Sentinel (lv 70).\n"
+            "🏹 **Marksmanship** — ranged, consumes arrows. Archery Range (lv 1) → Sky Archer (lv 70).\n"
+            "  Arrows are crafted via Carpentry or looted from combat.\n"
+            "🔮 **Spellcraft** — magic, consumes runes. Cantrip Study (lv 1) → Arcane Surge (lv 75).\n"
+            "  Runes are produced by Lore or found in activities.\n"
+            "🙏 **Devotion** — pray at shrines by consuming bones. Settlement Shrine (lv 1) → High Altar (lv 50).\n\n"
+            "**🍖 Food** — mid and high-tier combat areas consume food (cooked fish or healing potions).\n"
+            "Without food, XP and loot are reduced. If completely unfed, you may be knocked out early.\n\n"
+            "**Gear matters** — equip better weapons and armour.\n"
+            "`/mmo gear` — see your equipped slots and bonuses.\n"
+            "`/mmo loadout save/load` — save gear presets for quick combat style switching."
         ),
     },
     {
@@ -683,32 +754,79 @@ _GUIDE_TOPICS: list[dict] = [
         "emoji": "🛡️",
         "title": "Crafting & Equipment",
         "body": (
-            "**Crafting gear** with `/mmo craft <recipe>`\n"
-            "Requires bars from Smithing. Recipes by tier:\n"
-            "• Bronze (lv 1) → Iron (lv 15) → Steel (lv 30) → Mithril (lv 50) → Adamant (lv 70) → Rune (lv 85)\n"
-            "Each tier has: sword, helm, platebody, platelegs, shield.\n\n"
-            "**Equipping gear**\n"
-            "`/mmo equip <item>` — equip a weapon or armour piece from your inventory.\n"
-            "`/mmo unequip <slot>` — take it off.\n"
-            "`/mmo gear` — view all equipped slots and total stat bonuses.\n\n"
-            "Higher-tier gear requires **Swordplay** (weapons) or **Guard** (armour) levels to wear."
+            "**Crafting** with `/mmo craft <recipe> [quantity]`\n\n"
+            "**Melee gear (Smithing)**\n"
+            "Bronze → Iron → Steel → Mithril → Adamant → Rune\n"
+            "Each tier: sword, helm, platebody, platelegs, shield.\n\n"
+            "**Ranged gear (Tailoring + Carpentry)**\n"
+            "Leather/Studded/Dragonhide coif, body, chaps.\n"
+            "Bows: Shortbow → Oak → Willow → Yew → Magic (via Carpentry).\n\n"
+            "**Magic gear (Tailoring + Carpentry)**\n"
+            "Wizard/Battle/Mystic/Arcane robes (hood, top, bottom).\n"
+            "Staves: Apprentice → Adept → Mystic → Arcane → Void (via Carpentry).\n\n"
+            "**Equipping**\n"
+            "`/mmo equip <item>` · `/mmo unequip <slot>` · `/mmo gear`\n\n"
+            "**Loadout presets** (up to 3 saved sets)\n"
+            "`/mmo loadout save <name>` — save current gear\n"
+            "`/mmo loadout load <name>` — swap to a saved preset\n"
+            "`/mmo loadout list` — view presets"
         ),
     },
     {
         "id": "market",
-        "label": "Market",
+        "label": "Market & Shop",
         "emoji": "💰",
-        "title": "Market",
+        "title": "Market & Shop",
         "body": (
-            "Players trade items for gold using the market.\n\n"
-            "`/mmo market listings` — browse all active listings, grouped by category.\n"
-            "`/mmo market listings <item>` — filter to one item, sorted cheapest first.\n"
-            "`/mmo market buy <id>` — buy from a listing.\n"
-            "`/mmo market sell <item> <qty> <price>` — list one of your items.\n"
-            "`/mmo market mine` — view your active listings and remaining slots.\n"
-            "`/mmo market delist <id>` — cancel a listing and get the items back.\n\n"
-            "**Limits:** each player has **6 listing slots**.\n"
-            "Gold itself cannot be listed."
+            "**Player market** — trade with other players for gold.\n"
+            "`/mmo market listings` — browse listings by category.\n"
+            "`/mmo market listings <item>` — filter to one item.\n"
+            "`/mmo market buy <id>` — buy a listing.\n"
+            "`/mmo market sell <item> <qty> <price>` — list an item.\n"
+            "`/mmo market mine` — view your listings.\n"
+            "`/mmo market delist <id>` — cancel and get items back.\n"
+            "Each player has **6 listing slots** (7 for Dustroad members). Gold cannot be listed.\n\n"
+            "**NPC store** — last resort, pays 60% of base value (70% for Ashveil members).\n"
+            "`/mmo shop sell <item> <qty>` — sell directly to the settlement.\n"
+            "`/mmo shop prices` — browse store prices.\n\n"
+            "**Item lookup**\n"
+            "`/mmo item <name>` — see where to get an item and what it's used for."
+        ),
+    },
+    {
+        "id": "contracts",
+        "label": "Contracts",
+        "emoji": "📋",
+        "title": "Contracts",
+        "body": (
+            "The settlement posts **daily bounties** for needed supplies.\n\n"
+            "`/mmo contracts` — view your 3 active contracts and progress.\n\n"
+            "Each contract asks for a specific item and quantity. As you collect from activities, "
+            "matching items automatically count toward progress.\n\n"
+            "Completing a contract rewards **bonus XP and gold** on top of your normal earnings.\n\n"
+            "Contracts refresh every **24 hours**. The 3 tasks are scaled to your current skill levels.\n\n"
+            "_Tip: check your contracts before choosing an activity — you might earn bonus rewards "
+            "for training you were already planning._"
+        ),
+    },
+    {
+        "id": "factions",
+        "label": "Factions",
+        "emoji": "⚜️",
+        "title": "Factions",
+        "body": (
+            "Three factions compete for influence over the settlement.\n\n"
+            "⚔️ **The Thornwall** — _\"Where others flee, the Thornwall holds the line.\"_\n"
+            "Bonus: Swordplay, Marksmanship, Spellcraft, Guard\n"
+            "Perk: combat activities drop **15% extra gold**.\n\n"
+            "📖 **The Ashveil** — _\"The pen and the forge outlast any blade.\"_\n"
+            "Bonus: Smithing, Alchemy, Tailoring, Lore\n"
+            "Perk: the settlement store pays **70%** instead of 60%.\n\n"
+            "🧭 **The Dustroad** — _\"They know every route and every price.\"_\n"
+            "Bonus: Foraging, Prospecting, Angling, Trapping, Commerce\n"
+            "Perk: **7 market listing slots** instead of 6.\n\n"
+            "`/mmo faction` — view standings (total faction XP), join a faction.\n"
+            "You can only join once — switching may be possible between seasons."
         ),
     },
 ]
@@ -939,9 +1057,12 @@ class MMO(commands.GroupCog, name="mmo"):
             if existing:
                 xp, loot, consumed, hours = _calculate_rewards(existing, player["faction_id"], conn=conn)
                 if xp > 0 or loot:
+                    prev_act = ACTIVITIES.get(existing["action"])
+                    if prev_act and prev_act.food_per_hour > 0:
+                        fc, fr = _consume_food_for_combat(conn, uid, prev_act.food_per_hour, hours)
+                        xp, loot = _apply_food_penalty(xp, loot, fr)
                     _apply_rewards(conn, uid, existing["skill"], xp, loot, consumed)
                     _tick_contracts(conn, uid, loot)
-                    prev_act = ACTIVITIES.get(existing["action"])
                     prev_name = prev_act.name if prev_act else existing["action"]
                     top_loot = sorted(loot.items(), key=lambda kv: kv[1], reverse=True)[:3]
                     loot_str = ", ".join(
@@ -1030,16 +1151,33 @@ class MMO(commands.GroupCog, name="mmo"):
                 await interaction.response.send_message("Not enough time has passed yet.", ephemeral=True)
                 return
 
-            _apply_rewards(conn, uid, act_row["skill"], xp_gained, loot, consumed)
+            # Food consumption for combat activities
+            act_def = ACTIVITIES.get(act_row["action"])
+            food_consumed: dict[str, int] = {}
+            fed_ratio = 1.0
+            knocked_out = False
+            if act_def and act_def.food_per_hour > 0:
+                food_consumed, fed_ratio = _consume_food_for_combat(conn, uid, act_def.food_per_hour, hours)
+                xp_gained, loot = _apply_food_penalty(xp_gained, loot, fed_ratio)
+                # Death roll: 20% chance of knockout if completely unfed
+                if fed_ratio == 0.0 and random.random() < 0.20:
+                    knocked_out = True
+            consumed = {**consumed, **food_consumed}
+
+            _apply_rewards(conn, uid, act_row["skill"], xp_gained, loot, {k: v for k, v in consumed.items() if k not in food_consumed})
             completed_contracts = _tick_contracts(conn, uid, loot)
 
-            # Reset the activity timer
-            now = utcnow().isoformat()
-            cap = (utcnow() + timedelta(hours=OFFLINE_CAP_HOURS)).isoformat()
-            conn.execute(
-                "UPDATE activity SET started_at = ?, ends_at = ?, collected = collected + 1 WHERE user_id = ?",
-                (now, cap, uid),
-            )
+            if knocked_out:
+                # Activity ends — delete the row so the player must retrain
+                conn.execute("DELETE FROM activity WHERE user_id = ?", (uid,))
+            else:
+                # Reset the activity timer
+                now = utcnow().isoformat()
+                cap = (utcnow() + timedelta(hours=OFFLINE_CAP_HOURS)).isoformat()
+                conn.execute(
+                    "UPDATE activity SET started_at = ?, ends_at = ?, collected = collected + 1 WHERE user_id = ?",
+                    (now, cap, uid),
+                )
             conn.commit()
 
             skills_after = _get_skills(conn, uid)
@@ -1087,13 +1225,28 @@ class MMO(commands.GroupCog, name="mmo"):
         else:
             embed.add_field(name="Loot", value="Nothing this time.", inline=False)
 
-        # Consumed materials
+        # Consumed materials (activity consumes + food)
         if consumed:
             consumed_lines = [
                 f"-{qty:,} {ITEMS[iid].name if iid in ITEMS else iid}"
                 for iid, qty in consumed.items()
             ]
             embed.add_field(name="Used", value="\n".join(consumed_lines), inline=False)
+
+        # Food penalty / knockout warning
+        if knocked_out:
+            embed.add_field(
+                name="💀 Knocked Out",
+                value="You fought without food and were driven back. Activity stopped — use `/mmo train` to get back out there.",
+                inline=False,
+            )
+        elif fed_ratio < 1.0:
+            pct = int((1.0 - fed_ratio) * 100)
+            embed.add_field(
+                name="⚠️ Fought Hungry",
+                value=f"You ran out of food for {pct}% of this session. XP and loot reduced — stock up before next time!",
+                inline=False,
+            )
 
         if completed_contracts:
             cc_lines = []
@@ -1104,7 +1257,8 @@ class MMO(commands.GroupCog, name="mmo"):
                 )
             embed.add_field(name="Contracts Completed!", value="\n".join(cc_lines), inline=False)
 
-        embed.set_footer(text="Activity continues. Come back in up to 12h to collect again.")
+        footer = "Activity stopped — use /mmo train to restart." if knocked_out else "Activity continues. Come back in up to 12h to collect again."
+        embed.set_footer(text=footer)
         await interaction.response.send_message(embed=embed)
 
     # ── /mmo stop ────────────────────────────────────────────────────────────
@@ -1125,6 +1279,11 @@ class MMO(commands.GroupCog, name="mmo"):
                 return
 
             xp_gained, loot, consumed, hours = _calculate_rewards(act_row, player["faction_id"], conn=conn)
+            act_def_stop = ACTIVITIES.get(act_row["action"])
+            food_consumed_stop: dict[str, int] = {}
+            if act_def_stop and act_def_stop.food_per_hour > 0 and (xp_gained > 0 or loot):
+                food_consumed_stop, fed_ratio_stop = _consume_food_for_combat(conn, uid, act_def_stop.food_per_hour, hours)
+                xp_gained, loot = _apply_food_penalty(xp_gained, loot, fed_ratio_stop)
             if xp_gained > 0 or loot:
                 _apply_rewards(conn, uid, act_row["skill"], xp_gained, loot, consumed)
             _tick_contracts(conn, uid, loot)
@@ -1607,20 +1766,33 @@ class MMO(commands.GroupCog, name="mmo"):
                 return
 
             if join is None:
-                # Show all factions with member counts
-                counts = {
-                    r["faction_id"]: r["n"]
+                # Faction standings: member count + total XP
+                stats = {
+                    r["faction_id"]: {"n": r["n"], "xp": r["total_xp"]}
                     for r in conn.execute(
-                        "SELECT faction_id, COUNT(*) AS n FROM players WHERE faction_id IS NOT NULL GROUP BY faction_id"
+                        "SELECT faction_id, COUNT(*) AS n, SUM(total_xp) AS total_xp "
+                        "FROM players WHERE faction_id IS NOT NULL GROUP BY faction_id"
                     ).fetchall()
                 }
+                # Determine leading faction by total XP
+                leader = max(stats, key=lambda fid: stats[fid]["xp"], default=None) if stats else None
+
                 embed = discord.Embed(title="Factions", color=MMO_COLOR)
                 for f in FACTIONS.values():
                     bonus_names = ", ".join(SKILLS[s].display for s in f.bonus_skills if s in SKILLS)
-                    n = counts.get(f.id, 0)
-                    value = f"{f.description}\n**Bonus skills:** {bonus_names}\n**Members:** {n}"
+                    s = stats.get(f.id, {"n": 0, "xp": 0})
+                    tags = []
                     if player["faction_id"] == f.id:
-                        value += "  *(yours)*"
+                        tags.append("*(yours)*")
+                    if f.id == leader:
+                        tags.append("🏆 **Leading**")
+                    tag_str = "  " + " ".join(tags) if tags else ""
+                    value = (
+                        f"{f.description}\n"
+                        f"**Bonus skills:** {bonus_names}\n"
+                        f"**Perk:** {f.perk}\n"
+                        f"**Members:** {s['n']}  |  **Total XP:** {s['xp']:,}{tag_str}"
+                    )
                     embed.add_field(name=f"{f.emoji} {f.name}", value=value, inline=False)
                 await interaction.response.send_message(embed=embed)
                 return
@@ -1655,6 +1827,7 @@ class MMO(commands.GroupCog, name="mmo"):
             color=f.color,
         )
         embed.add_field(name="Bonus skills (1.2× XP)", value=bonus_names, inline=False)
+        embed.add_field(name="Faction perk", value=f.perk, inline=False)
         await interaction.response.send_message(embed=embed)
 
     @faction.autocomplete("join")
@@ -1663,6 +1836,80 @@ class MMO(commands.GroupCog, name="mmo"):
             app_commands.Choice(name=f.name, value=f.id)
             for f in FACTIONS.values()
             if current.lower() in f.name.lower()
+        ]
+
+    # ── /mmo origin ───────────────────────────────────────────────────────────
+
+    ORIGIN_CHANGE_COST = 500
+
+    @app_commands.command(name="origin", description="Browse origins or change yours for 500 gold.")
+    @app_commands.describe(change="Origin to change to (costs 500 gold)")
+    async def origin_cmd(self, interaction: discord.Interaction, change: str | None = None):
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You need a character first.", ephemeral=True)
+                return
+
+            if change is None:
+                embed = discord.Embed(
+                    title="Origins",
+                    description=f"Change your origin with `/mmo origin <name>` for **{self.ORIGIN_CHANGE_COST} gold**.",
+                    color=MMO_COLOR,
+                )
+                for o in ORIGINS.values():
+                    val = f"*{o.tagline}*\n{o.description}"
+                    if player["origin_id"] == o.id:
+                        val += "\n*(current)*"
+                    embed.add_field(name=f"{o.emoji} {o.name}", value=val, inline=False)
+                await interaction.response.send_message(embed=embed, ephemeral=True)
+                return
+
+            origin = ORIGINS.get(change)
+            if not origin:
+                names = ", ".join(ORIGINS.keys())
+                await interaction.response.send_message(f"Unknown origin. Options: {names}", ephemeral=True)
+                return
+            if player["origin_id"] == change:
+                await interaction.response.send_message("You already have that origin.", ephemeral=True)
+                return
+
+            gold_row = conn.execute(
+                "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = 'gold'", (uid,)
+            ).fetchone()
+            gold = gold_row["quantity"] if gold_row else 0
+            if gold < self.ORIGIN_CHANGE_COST:
+                await interaction.response.send_message(
+                    f"You need **{self.ORIGIN_CHANGE_COST}g** to change origins (you have {gold}g).",
+                    ephemeral=True,
+                )
+                return
+
+            conn.execute(
+                "UPDATE inventory SET quantity = quantity - ? WHERE user_id = ? AND item_id = 'gold'",
+                (self.ORIGIN_CHANGE_COST, uid),
+            )
+            conn.execute("UPDATE players SET origin_id = ? WHERE user_id = ?", (change, uid))
+            conn.commit()
+        finally:
+            conn.close()
+
+        embed = discord.Embed(
+            title=f"Origin changed to {origin.emoji} {origin.name}",
+            description=origin.description,
+            color=MMO_COLOR,
+        )
+        embed.set_footer(text=f"-{self.ORIGIN_CHANGE_COST} gold")
+        await interaction.response.send_message(embed=embed)
+
+    @origin_cmd.autocomplete("change")
+    async def origin_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=f"{o.emoji} {o.name}", value=o.id)
+            for o in ORIGINS.values()
+            if current.lower() in o.name.lower()
         ]
 
     # ── /mmo roster ───────────────────────────────────────────────────────────
@@ -1758,6 +2005,92 @@ class MMO(commands.GroupCog, name="mmo"):
             app_commands.Choice(name=s.display, value=s.name)
             for s in SKILLS.values()
             if current.lower() in s.display.lower()
+        ][:25]
+
+    # ── /mmo item ─────────────────────────────────────────────────────────────
+
+    @app_commands.command(name="item", description="Look up an item — how to get it, what it's used for.")
+    @app_commands.describe(item="Item to look up")
+    async def item_lookup(self, interaction: discord.Interaction, item: str):
+        item_def = ITEMS.get(item)
+        if not item_def:
+            await interaction.response.send_message("Unknown item. Try the item ID (e.g. `bronze_sword`).", ephemeral=True)
+            return
+
+        shop_price = max(1, int(item_def.value * self.SHOP_RATE))
+        info_lines = [f"*{item_def.description}*", f"**Category:** {item_def.category}"]
+        if item_def.value > 0:
+            info_lines.append(f"**Base value:** {item_def.value}g  |  **Shop sells for:** {shop_price}g")
+        if item_def.heals:
+            info_lines.append(f"**Heals:** {item_def.heals} HP")
+        if item_def.equip_slot:
+            info_lines.append(f"**Equip slot:** {item_def.equip_slot}")
+            s = item_def.equip_stats
+            bonuses = []
+            if s.attack_bonus:   bonuses.append(f"Attack +{s.attack_bonus}")
+            if s.strength_bonus: bonuses.append(f"Strength +{s.strength_bonus}")
+            if s.defense_bonus:  bonuses.append(f"Defence +{s.defense_bonus}")
+            if s.ranged_bonus:   bonuses.append(f"Ranged +{s.ranged_bonus}")
+            if s.magic_bonus:    bonuses.append(f"Magic +{s.magic_bonus}")
+            if s.prayer_bonus:   bonuses.append(f"Prayer +{s.prayer_bonus}")
+            if bonuses:
+                info_lines.append(f"**Bonuses:** {', '.join(bonuses)}")
+        if item_def.skill_req:
+            reqs = ", ".join(
+                f"Level {lvl} {SKILLS[sk].display if sk in SKILLS else sk}"
+                for sk, lvl in item_def.skill_req.items()
+            )
+            info_lines.append(f"**Requires:** {reqs}")
+
+        embed = discord.Embed(title=item_def.name, description="\n".join(info_lines), color=MMO_COLOR)
+
+        # Where to get it: activities that drop it
+        sources = [a for a in ACTIVITIES.values() if any(d.item_id == item for d in a.loot_table)]
+        if sources:
+            source_lines = [
+                f"{a.name} ({SKILLS[a.skill].display if a.skill in SKILLS else a.skill}, lv {a.level_req})"
+                for a in sorted(sources, key=lambda a: a.level_req)[:6]
+            ]
+            embed.add_field(name="Dropped by", value="\n".join(source_lines), inline=False)
+
+        # Recipes that produce it
+        produces = [r for r in RECIPES.values() if r.output_item == item]
+        if produces:
+            lines = []
+            for r in produces[:4]:
+                ing = ", ".join(
+                    f"{q}× {ITEMS[i].name if i in ITEMS else i}" for i, q in r.ingredients
+                )
+                skill_disp = SKILLS[r.skill].display if r.skill in SKILLS else r.skill
+                lines.append(f"`/mmo craft {r.id}` — {ing} (lv {r.level_req} {skill_disp})")
+            embed.add_field(name="Crafted via", value="\n".join(lines), inline=False)
+
+        # Activities that consume it
+        consumes_in = [a for a in ACTIVITIES.values() if any(c[0] == item for c in a.consumes)]
+        if consumes_in:
+            lines = [
+                f"{a.name} ({SKILLS[a.skill].display if a.skill in SKILLS else a.skill})"
+                for a in sorted(consumes_in, key=lambda a: a.level_req)[:5]
+            ]
+            embed.add_field(name="Used by activities", value="\n".join(lines), inline=False)
+
+        # Recipes that use it as an ingredient
+        used_in = [r for r in RECIPES.values() if any(i == item for i, _ in r.ingredients)]
+        if used_in:
+            lines = [
+                f"`/mmo craft {r.id}` → {ITEMS[r.output_item].name if r.output_item in ITEMS else r.output_item}"
+                for r in used_in[:5]
+            ]
+            embed.add_field(name="Used in recipes", value="\n".join(lines), inline=False)
+
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @item_lookup.autocomplete("item")
+    async def item_lookup_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=itm.name, value=iid)
+            for iid, itm in ITEMS.items()
+            if current.lower() in itm.name.lower() or current.lower() in iid.lower()
         ][:25]
 
     # ── /mmo guide ────────────────────────────────────────────────────────────
@@ -2289,12 +2622,15 @@ class MMO(commands.GroupCog, name="mmo"):
                 await interaction.response.send_message(f"Unknown item `{item}`.", ephemeral=True)
                 return
 
+            # Dustroad perk: 7 market slots instead of 6
+            max_slots = 7 if player["faction_id"] == "dustroad" else MARKET_MAX_LISTINGS
+
             active_count = conn.execute(
                 "SELECT COUNT(*) AS n FROM market_listings WHERE seller_id = ? AND active = 1", (uid,)
             ).fetchone()["n"]
-            if active_count >= MARKET_MAX_LISTINGS:
+            if active_count >= max_slots:
                 await interaction.response.send_message(
-                    f"You're using all {MARKET_MAX_LISTINGS} listing slots. "
+                    f"You're using all {max_slots} listing slots. "
                     f"Delist something first with `/mmo market delist`.",
                     ephemeral=True,
                 )
@@ -2319,7 +2655,7 @@ class MMO(commands.GroupCog, name="mmo"):
                 (uid, item, quantity, price),
             )
             conn.commit()
-            slots_left = MARKET_MAX_LISTINGS - active_count - 1
+            slots_left = max_slots - active_count - 1
         finally:
             conn.close()
 
@@ -2581,7 +2917,6 @@ class MMO(commands.GroupCog, name="mmo"):
             )
             return
 
-        price_each = max(1, int(item_def.value * self.SHOP_RATE))
         uid = str(interaction.user.id)
         conn = get_db()
         try:
@@ -2589,6 +2924,10 @@ class MMO(commands.GroupCog, name="mmo"):
             if not player:
                 await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
                 return
+
+            # Ashveil perk: 70% shop rate instead of 60%
+            shop_rate = 0.70 if player["faction_id"] == "ashveil" else self.SHOP_RATE
+            price_each = max(1, int(item_def.value * shop_rate))
 
             inv_row = conn.execute(
                 "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?", (uid, item)
