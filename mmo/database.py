@@ -241,5 +241,10 @@ def init_db():
     except Exception:
         pass
 
+    try:
+        conn.execute("ALTER TABLE players ADD COLUMN faction_switch_free INTEGER NOT NULL DEFAULT 1")
+    except Exception:
+        pass
+
     conn.commit()
     conn.close()

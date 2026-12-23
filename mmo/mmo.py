@@ -12,6 +12,7 @@ Commands:
 """
 
 import json
+import math
 import random
 from datetime import datetime, timezone, timedelta
 
@@ -23,7 +24,7 @@ from utils.logger import get_logger
 from .database import get_db, init_db
 from .skills import SKILLS, SKILL_NAMES, STARTING_XP, OFFLINE_CAP_HOURS, COMBAT_SKILLS, ENDURANCE_XP_RATIO, level_from_xp, xp_for_level, xp_to_next_level, LEVEL_CAP
 from .items import ITEMS
-from .activities import ACTIVITIES, BY_SKILL
+from .activities import ACTIVITIES, BY_SKILL, Enemy
 from .factions import FACTIONS, get_xp_rate
 from .origins import ORIGINS, Origin
 from .sprites import portrait_sprite, attach_thumbnail
@@ -311,19 +312,19 @@ def _time_str(hours: float) -> str:
     return f"{m}m"
 
 
-def _consume_food_for_combat(conn, uid: str, food_per_hour: float, hours: float) -> tuple[dict[str, int], float]:
+def _consume_food_for_combat(conn, uid: str, hp_per_hour: float, hours: float) -> tuple[dict[str, int], float]:
     """
     Consume food from inventory for a combat activity.
     Returns (food_consumed dict, fed_ratio) where fed_ratio is 0.0–1.0.
-    Unfed hours give 50% XP/loot (fed_ratio < 1.0 means some hours lacked food).
-    Food is used best-first by heal value.
+    hp_per_hour is HP healed needed per hour; better food means fewer items consumed.
+    Food is used best-first by heal value (shark before shrimp, etc.).
     """
-    if food_per_hour <= 0:
+    if hp_per_hour <= 0:
         return {}, 1.0
 
-    food_needed = max(1, round(hours * food_per_hour))
+    hp_needed = hours * hp_per_hour
 
-    # Collect all food items in inventory, sorted best-first
+    # Collect all food items in inventory, sorted best heal value first
     food_items_sorted = sorted(
         [(iid, itm) for iid, itm in ITEMS.items() if itm.heals > 0],
         key=lambda x: x[1].heals,
@@ -331,10 +332,10 @@ def _consume_food_for_combat(conn, uid: str, food_per_hour: float, hours: float)
     )
 
     consumed: dict[str, int] = {}
-    total_consumed = 0
+    total_healed = 0.0
 
-    for item_id, _ in food_items_sorted:
-        if total_consumed >= food_needed:
+    for item_id, itm in food_items_sorted:
+        if total_healed >= hp_needed:
             break
         row = conn.execute(
             "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?",
@@ -342,9 +343,11 @@ def _consume_food_for_combat(conn, uid: str, food_per_hour: float, hours: float)
         ).fetchone()
         if not row or row["quantity"] <= 0:
             continue
-        can_take = min(row["quantity"], food_needed - total_consumed)
+        hp_remaining = hp_needed - total_healed
+        items_needed = math.ceil(hp_remaining / itm.heals)
+        can_take = min(row["quantity"], items_needed)
         consumed[item_id] = can_take
-        total_consumed += can_take
+        total_healed += can_take * itm.heals
 
     for item_id, qty in consumed.items():
         conn.execute(
@@ -352,7 +355,7 @@ def _consume_food_for_combat(conn, uid: str, food_per_hour: float, hours: float)
             (qty, uid, item_id),
         )
 
-    fed_ratio = min(total_consumed, food_needed) / food_needed if food_needed > 0 else 1.0
+    fed_ratio = min(total_healed, hp_needed) / hp_needed if hp_needed > 0 else 1.0
     return consumed, fed_ratio
 
 
@@ -1243,8 +1246,14 @@ class MMO(commands.GroupCog, name="mmo"):
                 xp, loot, consumed, hours = _calculate_rewards(existing, player["faction_id"], conn=conn)
                 if xp > 0 or loot:
                     prev_act = ACTIVITIES.get(existing["action"])
-                    if prev_act and prev_act.food_per_hour > 0:
-                        fc, fr = _consume_food_for_combat(conn, uid, prev_act.food_per_hour, hours)
+                    if prev_act and prev_act.hp_per_hour > 0:
+                        hp_rate = prev_act.hp_per_hour
+                        if prev_act.enemy_pool:
+                            enc = random.choices(prev_act.enemy_pool, weights=[e.weight for e in prev_act.enemy_pool])[0]
+                            xp = int(xp * enc.xp_mult)
+                            loot = {k: max(1, int(v * enc.loot_mult)) for k, v in loot.items()}
+                            hp_rate = prev_act.hp_per_hour * enc.hp_mult
+                        fc, fr = _consume_food_for_combat(conn, uid, hp_rate, hours)
                         xp, loot = _apply_food_penalty(xp, loot, fr)
                     _apply_rewards(conn, uid, existing["skill"], xp, loot, consumed)
                     _tick_contracts(conn, uid, loot)
@@ -1348,13 +1357,20 @@ class MMO(commands.GroupCog, name="mmo"):
                 await interaction.response.send_message("Not enough time has passed yet.", ephemeral=True)
                 return
 
-            # Food consumption for combat activities
+            # Enemy roll + food consumption for combat activities
             act_def = ACTIVITIES.get(act_row["action"])
             food_consumed: dict[str, int] = {}
             fed_ratio = 1.0
             knocked_out = False
-            if act_def and act_def.food_per_hour > 0:
-                food_consumed, fed_ratio = _consume_food_for_combat(conn, uid, act_def.food_per_hour, hours)
+            enemy_encountered: Enemy | None = None
+            if act_def and act_def.hp_per_hour > 0:
+                hp_rate = act_def.hp_per_hour
+                if act_def.enemy_pool:
+                    enemy_encountered = random.choices(act_def.enemy_pool, weights=[e.weight for e in act_def.enemy_pool])[0]
+                    xp_gained = int(xp_gained * enemy_encountered.xp_mult)
+                    loot = {k: max(1, int(v * enemy_encountered.loot_mult)) for k, v in loot.items()}
+                    hp_rate = act_def.hp_per_hour * enemy_encountered.hp_mult
+                food_consumed, fed_ratio = _consume_food_for_combat(conn, uid, hp_rate, hours)
                 xp_gained, loot = _apply_food_penalty(xp_gained, loot, fed_ratio)
                 # Death roll: 20% chance of knockout if completely unfed
                 if fed_ratio == 0.0 and random.random() < 0.20:
@@ -1397,6 +1413,22 @@ class MMO(commands.GroupCog, name="mmo"):
             description=desc,
             color=MMO_COLOR,
         )
+
+        # Enemy encountered
+        if enemy_encountered:
+            mods = []
+            if enemy_encountered.xp_mult != 1.0:
+                sign = "+" if enemy_encountered.xp_mult > 1 else ""
+                mods.append(f"{sign}{int((enemy_encountered.xp_mult - 1) * 100)}% XP")
+            if enemy_encountered.loot_mult != 1.0:
+                sign = "+" if enemy_encountered.loot_mult > 1 else ""
+                mods.append(f"{sign}{int((enemy_encountered.loot_mult - 1) * 100)}% loot")
+            mod_str = f" *({"," .join(mods)})*" if mods else ""
+            embed.add_field(
+                name="Enemy",
+                value=f"**{enemy_encountered.name}**{mod_str}\n_{enemy_encountered.description}_",
+                inline=False,
+            )
 
         # XP field with level-up detection and progress
         xp_line = _fmt_xp(skill, skills_before.get(skill, 0), skills_after.get(skill, 0))
@@ -1488,8 +1520,14 @@ class MMO(commands.GroupCog, name="mmo"):
             xp_gained, loot, consumed, hours = _calculate_rewards(act_row, player["faction_id"], conn=conn)
             act_def_stop = ACTIVITIES.get(act_row["action"])
             food_consumed_stop: dict[str, int] = {}
-            if act_def_stop and act_def_stop.food_per_hour > 0 and (xp_gained > 0 or loot):
-                food_consumed_stop, fed_ratio_stop = _consume_food_for_combat(conn, uid, act_def_stop.food_per_hour, hours)
+            if act_def_stop and act_def_stop.hp_per_hour > 0 and (xp_gained > 0 or loot):
+                hp_rate_stop = act_def_stop.hp_per_hour
+                if act_def_stop.enemy_pool:
+                    enc_stop = random.choices(act_def_stop.enemy_pool, weights=[e.weight for e in act_def_stop.enemy_pool])[0]
+                    xp_gained = int(xp_gained * enc_stop.xp_mult)
+                    loot = {k: max(1, int(v * enc_stop.loot_mult)) for k, v in loot.items()}
+                    hp_rate_stop = act_def_stop.hp_per_hour * enc_stop.hp_mult
+                food_consumed_stop, fed_ratio_stop = _consume_food_for_combat(conn, uid, hp_rate_stop, hours)
                 xp_gained, loot = _apply_food_penalty(xp_gained, loot, fed_ratio_stop)
             if xp_gained > 0 or loot:
                 _apply_rewards(conn, uid, act_row["skill"], xp_gained, loot, consumed)
@@ -1984,7 +2022,12 @@ class MMO(commands.GroupCog, name="mmo"):
                 # Determine leading faction by total XP
                 leader = max(stats, key=lambda fid: stats[fid]["xp"], default=None) if stats else None
 
-                embed = discord.Embed(title="Factions", color=MMO_COLOR)
+                switch_note = ""
+                if player["faction_id"] and player["faction_switch_free"]:
+                    switch_note = "\n*You have one free faction switch available — use `/mmo faction join <name>`.*"
+                elif not player["faction_id"]:
+                    switch_note = "\n*Use `/mmo faction join <name>` to join a faction.*"
+                embed = discord.Embed(title="Factions", description=switch_note.strip() or None, color=MMO_COLOR)
                 for f in FACTIONS.values():
                     bonus_names = ", ".join(SKILLS[s].display for s in f.bonus_skills if s in SKILLS)
                     s = stats.get(f.id, {"n": 0, "xp": 0})
@@ -2014,27 +2057,30 @@ class MMO(commands.GroupCog, name="mmo"):
                 await interaction.response.send_message(f"You're already in {FACTIONS[join].name}.", ephemeral=True)
                 return
 
-            if player["faction_id"]:
+            if player["faction_id"] and not player["faction_switch_free"]:
                 await interaction.response.send_message(
-                    "You're already in a faction. Switching factions will be possible between seasons.",
+                    "You've used your free faction switch. Switching again will be possible between seasons.",
                     ephemeral=True,
                 )
                 return
 
-            conn.execute("UPDATE players SET faction_id = ? WHERE user_id = ?", (join, uid))
+            conn.execute("UPDATE players SET faction_id = ?, faction_switch_free = 0 WHERE user_id = ?", (join, uid))
             conn.commit()
         finally:
             conn.close()
 
         f = FACTIONS[join]
         bonus_names = ", ".join(SKILLS[s].display for s in f.bonus_skills if s in SKILLS)
+        was_switch = bool(player["faction_id"])
         embed = discord.Embed(
-            title=f"{f.emoji} Joined {f.name}",
+            title=f"{f.emoji} {'Switched to' if was_switch else 'Joined'} {f.name}",
             description=f.description,
             color=f.color,
         )
         embed.add_field(name="Bonus skills (1.2× XP)", value=bonus_names, inline=False)
         embed.add_field(name="Faction perk", value=f.perk, inline=False)
+        if was_switch:
+            embed.set_footer(text="You've used your one free faction switch.")
         await interaction.response.send_message(embed=embed)
 
     @faction.autocomplete("join")
@@ -2348,8 +2394,8 @@ class MMO(commands.GroupCog, name="mmo"):
                         f"{q}× {ITEMS[i].name if i in ITEMS else i}" for i, q in a.consumes
                     )
                     line += f"\n  ↳ Needs: {cons}/hr"
-                if a.food_per_hour > 0:
-                    line += f" · 🍖 {a.food_per_hour}/hr"
+                if a.hp_per_hour > 0:
+                    line += f" · 🍖 {a.hp_per_hour} HP/hr"
                 if a.loot_table:
                     main_drops = ", ".join(
                         f"{d.min_qty}–{d.max_qty}× {ITEMS[d.item_id].name if d.item_id in ITEMS else d.item_id}"
