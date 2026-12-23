@@ -627,7 +627,7 @@ class JoinEventView(discord.ui.View):
             player = _get_player(conn, uid)
             if not player:
                 await interaction.response.send_message(
-                    "You need a character to participate. Use `/mmo start`.", ephemeral=True
+                    "You need a character to participate. Use `/start`.", ephemeral=True
                 )
                 return
 
@@ -673,22 +673,22 @@ _GUIDE_TOPICS: list[dict] = [
         "title": "Getting Started",
         "body": (
             "**1. Create your character**\n"
-            "`/mmo start` — fill in a name, appearance, and backstory, then pick an Origin.\n"
+            "`/start` — fill in a name, appearance, and backstory, then pick an Origin.\n"
             "• 🧭 **Wanderer** — balanced, modest starting gear\n"
             "• ⚒️ **Ironhand** — crafting materials, forge-ready\n"
             "• ⚔️ **Bladesworn** — bronze sword, combat basics\n"
             "• 📜 **Inkscribe** — herbs and knowledge\n"
             "• 🎣 **Tidecaller** — fishing supplies\n"
             "• 🌑 **Veilborn** — runes and enchanted cloth\n"
-            "You can change your origin later with `/mmo origin` for 500 gold.\n\n"
+            "You can change your origin later with `/origin` for 500 gold.\n\n"
             "**2. Choose a faction**\n"
-            "`/mmo faction join <name>` — each gives a **1.2× XP bonus** to linked skills plus a unique perk.\n"
+            "`/faction join <name>` — each gives a **1.2× XP bonus** to linked skills plus a unique perk.\n"
             "• ⚔️ **Thornwall** — Swordplay, Marksmanship, Spellcraft, Guard\n"
             "• 📖 **Ashveil** — Smithing, Alchemy, Tailoring, Lore, Spellcraft\n"
             "• 🧭 **Dustroad** — Foraging, Prospecting, Angling, Trapping, Commerce\n\n"
             "**3. Start training**\n"
-            "`/mmo train <skill> <activity>` — set your character working.\n"
-            "Time passes offline. Use `/mmo collect` to bank your progress."
+            "`/train <skill> <activity>` — set your character working.\n"
+            "Time passes offline. Use `/collect` to bank your progress."
         ),
     },
     {
@@ -698,18 +698,18 @@ _GUIDE_TOPICS: list[dict] = [
         "title": "Training & Collecting",
         "body": (
             "**Starting an activity**\n"
-            "`/mmo train <skill> <activity>` — pick a skill and an unlocked activity.\n"
+            "`/train <skill> <activity>` — pick a skill and an unlocked activity.\n"
             "Only one activity runs at a time. Higher-level activities unlock as your skill grows.\n\n"
             "**Collecting offline progress**\n"
-            "`/mmo collect` — banks up to **12 hours** of XP and loot.\n"
+            "`/collect` — banks up to **12 hours** of XP and loot.\n"
             "After collecting, the activity restarts automatically.\n\n"
             "**Stopping early**\n"
-            "`/mmo stop` — ends your current activity and collects partial progress.\n\n"
+            "`/stop` — ends your current activity and collects partial progress.\n\n"
             "**Checking in**\n"
-            "`/mmo status` — see your character, current activity, and time elapsed.\n"
-            "`/mmo skills` — see all your skill levels at once.\n\n"
+            "`/status` — see your character, current activity, and time elapsed.\n"
+            "`/skills` — see all your skill levels at once.\n\n"
             "**Contracts**\n"
-            "`/mmo contracts` — view your 3 daily bounties. Auto-tracked as you collect."
+            "`/contracts` — view your 3 daily bounties. Auto-tracked as you collect."
         ),
     },
     {
@@ -737,14 +737,14 @@ _GUIDE_TOPICS: list[dict] = [
         "body": (
             "Processing skills turn raw materials into gear and supplies. They **consume items** as they run.\n\n"
             "🍳 **Alchemy** — cook raw fish into food (heals in combat); brew healing potions from herbs.\n"
-            "⚒️ **Smithing** — smelt ore into bars, then craft melee gear via `/mmo craft`.\n"
+            "⚒️ **Smithing** — smelt ore into bars, then craft melee gear via `/craft`.\n"
             "🧵 **Tailoring** — craft ranged armour (leather/dragonhide) and magic robes (enchanted cloth).\n"
             "  • Hides from Trapping → leather/studded/dragonhide coif, body, chaps\n"
             "  • Enchanted cloth from Lore → wizard, mystic, arcane robe sets\n"
-            "🪵 **Carpentry** — craft bows (logs → shortbow/oak/willow/yew/magic bow) and staves via `/mmo craft`.\n"
+            "🪵 **Carpentry** — craft bows (logs → shortbow/oak/willow/yew/magic bow) and staves via `/craft`.\n"
             "  • Also fletch arrows via training (logs + bars → bronze/iron/steel arrows)\n"
             "📚 **Lore** — study texts to produce runes (for Spellcraft) and enchanted cloth (for Tailoring).\n\n"
-            "Tip: batch craft with `/mmo craft <recipe> <quantity>` to save clicks."
+            "Tip: batch craft with `/craft <recipe> <quantity>` to save clicks."
         ),
     },
     {
@@ -764,8 +764,8 @@ _GUIDE_TOPICS: list[dict] = [
             "**🍖 Food** — mid and high-tier combat areas consume food (cooked fish or healing potions).\n"
             "Without food, XP and loot are reduced. If completely unfed, you may be knocked out early.\n\n"
             "**Gear matters** — equip better weapons and armour.\n"
-            "`/mmo gear` — see your equipped slots and bonuses.\n"
-            "`/mmo loadout save/load` — save gear presets for quick combat style switching."
+            "`/gear` — see your equipped slots and bonuses.\n"
+            "`/loadout save/load` — save gear presets for quick combat style switching."
         ),
     },
     {
@@ -774,7 +774,7 @@ _GUIDE_TOPICS: list[dict] = [
         "emoji": "🛡️",
         "title": "Crafting & Equipment",
         "body": (
-            "**Crafting** with `/mmo craft <recipe> [quantity]`\n\n"
+            "**Crafting** with `/craft <recipe> [quantity]`\n\n"
             "**Melee gear (Smithing)**\n"
             "Bronze → Iron → Steel → Mithril → Adamant → Rune\n"
             "Each tier: sword, helm, platebody, platelegs, shield.\n\n"
@@ -785,11 +785,11 @@ _GUIDE_TOPICS: list[dict] = [
             "Wizard/Battle/Mystic/Arcane robes (hood, top, bottom).\n"
             "Staves: Apprentice → Adept → Mystic → Arcane → Void (via Carpentry).\n\n"
             "**Equipping**\n"
-            "`/mmo equip <item>` · `/mmo unequip <slot>` · `/mmo gear`\n\n"
+            "`/equip <item>` · `/unequip <slot>` · `/gear`\n\n"
             "**Loadout presets** (up to 3 saved sets)\n"
-            "`/mmo loadout save <name>` — save current gear\n"
-            "`/mmo loadout load <name>` — swap to a saved preset\n"
-            "`/mmo loadout list` — view presets"
+            "`/loadout save <name>` — save current gear\n"
+            "`/loadout load <name>` — swap to a saved preset\n"
+            "`/loadout list` — view presets"
         ),
     },
     {
@@ -799,18 +799,18 @@ _GUIDE_TOPICS: list[dict] = [
         "title": "Market & Shop",
         "body": (
             "**Player market** — trade with other players for gold.\n"
-            "`/mmo market listings` — browse listings by category.\n"
-            "`/mmo market listings <item>` — filter to one item.\n"
-            "`/mmo market buy <id>` — buy a listing.\n"
-            "`/mmo market sell <item> <qty> <price>` — list an item.\n"
-            "`/mmo market mine` — view your listings.\n"
-            "`/mmo market delist <id>` — cancel and get items back.\n"
+            "`/market listings` — browse listings by category.\n"
+            "`/market listings <item>` — filter to one item.\n"
+            "`/market buy <id>` — buy a listing.\n"
+            "`/market sell <item> <qty> <price>` — list an item.\n"
+            "`/market mine` — view your listings.\n"
+            "`/market delist <id>` — cancel and get items back.\n"
             "Each player has **6 listing slots** (7 for Dustroad members). Gold cannot be listed.\n\n"
             "**NPC store** — last resort, pays 60% of base value (70% for Ashveil members).\n"
-            "`/mmo shop sell <item> <qty>` — sell directly to the settlement.\n"
-            "`/mmo shop prices` — browse store prices.\n\n"
+            "`/shop sell <item> <qty>` — sell directly to the settlement.\n"
+            "`/shop prices` — browse store prices.\n\n"
             "**Item lookup**\n"
-            "`/mmo item <name>` — see where to get an item and what it's used for."
+            "`/item <name>` — see where to get an item and what it's used for."
         ),
     },
     {
@@ -820,7 +820,7 @@ _GUIDE_TOPICS: list[dict] = [
         "title": "Contracts",
         "body": (
             "The settlement posts **daily bounties** for needed supplies.\n\n"
-            "`/mmo contracts` — view your 3 active contracts and progress.\n\n"
+            "`/contracts` — view your 3 active contracts and progress.\n\n"
             "Each contract asks for a specific item and quantity. As you collect from activities, "
             "matching items automatically count toward progress.\n\n"
             "Completing a contract rewards **bonus XP and gold** on top of your normal earnings.\n\n"
@@ -845,7 +845,7 @@ _GUIDE_TOPICS: list[dict] = [
             "🧭 **The Dustroad** — _\"They know every route and every price.\"_\n"
             "Bonus: Foraging, Prospecting, Angling, Trapping, Commerce\n"
             "Perk: **7 market listing slots** instead of 6.\n\n"
-            "`/mmo faction` — view standings (total faction XP), join a faction.\n"
+            "`/faction` — view standings (total faction XP), join a faction.\n"
             "You can only join once — switching may be possible between seasons."
         ),
     },
@@ -858,14 +858,14 @@ _GUIDE_TOPICS: list[dict] = [
             "Quests are multi-stage stories that reward XP, gold, items, and **quest points**.\n\n"
             "**Four tiers:** 🌱 Novice · ⚔️ Intermediate · 🔥 Advanced · ⭐ Master\n\n"
             "**Commands**\n"
-            "`/mmo quest list` — browse all 23 quests with your completion status.\n"
-            "`/mmo quest view <name>` — see a quest's story, tasks, and rewards.\n"
-            "`/mmo quest advance <name>` — start a quest or advance to the next stage.\n\n"
+            "`/quest list` — browse all 23 quests with your completion status.\n"
+            "`/quest view <name>` — see a quest's story, tasks, and rewards.\n"
+            "`/quest advance <name>` — start a quest or advance to the next stage.\n\n"
             "**How quests work**\n"
-            "Each quest unfolds in stages. When you `/mmo quest advance`, you'll see the opening "
+            "Each quest unfolds in stages. When you `/quest advance`, you'll see the opening "
             "scene and your first objective. Complete it — gather items, train skills, or finish "
             "activities — then advance again to continue the story.\n\n"
-            "Some quests require others to be completed first. Check prerequisites in `/mmo quest view`.\n\n"
+            "Some quests require others to be completed first. Check prerequisites in `/quest view`.\n\n"
             "Quest points accumulate across all completed quests and unlock later content."
         ),
     },
@@ -881,9 +881,9 @@ _GUIDE_TOPICS: list[dict] = [
             "⚔️ **Warrior's Record** — combat skill levels and activity completions.\n"
             "⚒️ **Artisan's Compendium** — smithing, alchemy, lore, and carpentry mastery.\n\n"
             "**Commands**\n"
-            "`/mmo achievements list` — see all three diaries and your tier progress.\n"
-            "`/mmo achievements view <diary>` — see every task with ✅/❌ per requirement.\n"
-            "`/mmo achievements claim <diary> <tier>` — collect your reward once all tasks are done.\n\n"
+            "`/achievements list` — see all three diaries and your tier progress.\n"
+            "`/achievements view <diary>` — see every task with ✅/❌ per requirement.\n"
+            "`/achievements claim <diary> <tier>` — collect your reward once all tasks are done.\n\n"
             "_Unlike quests, diary tasks check your current state at claim time — previous "
             "training counts. No need to start them first._"
         ),
@@ -1058,9 +1058,39 @@ def _diary_ready_lines(conn, uid: str) -> list[str]:
     return lines
 
 
+# ── Channel check ────────────────────────────────────────────────────────────
+
+async def _check_mmo_channel(interaction: discord.Interaction) -> bool:
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT value FROM mmo_config WHERE key = 'mmo_channels'").fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return True  # not configured — allow everywhere until set up
+    ids = {int(c.strip()) for c in row["value"].split(",") if c.strip()}
+    if not ids or interaction.channel_id in ids:
+        return True
+    if not interaction.response.is_done():
+        await interaction.response.send_message(
+            "MMO commands can only be used in the designated MMO channels.",
+            ephemeral=True,
+        )
+    return False
+
+
+mmo_only = app_commands.check(_check_mmo_channel)
+
+
+class MMOGroup(app_commands.Group):
+    """app_commands.Group subclass that enforces the MMO channel restriction."""
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await _check_mmo_channel(interaction)
+
+
 # ── Cog ──────────────────────────────────────────────────────────────────────
 
-class MMO(commands.GroupCog, name="mmo"):
+class MMO(commands.Cog):
     """Idle MMO commands."""
 
     def __init__(self, bot: commands.Bot):
@@ -1086,6 +1116,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo start ───────────────────────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="start", description="Create your character.")
     async def start(self, interaction: discord.Interaction):
         uid = str(interaction.user.id)
@@ -1093,7 +1124,7 @@ class MMO(commands.GroupCog, name="mmo"):
         try:
             if _get_player(conn, uid):
                 await interaction.response.send_message(
-                    "You already have a character. Use `/mmo status` to check on them.",
+                    "You already have a character. Use `/status` to check on them.",
                     ephemeral=True,
                 )
                 return
@@ -1104,6 +1135,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo status ──────────────────────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="status", description="View your character and current activity.")
     async def status(self, interaction: discord.Interaction):
         uid = str(interaction.user.id)
@@ -1111,7 +1143,7 @@ class MMO(commands.GroupCog, name="mmo"):
         try:
             player = _get_player(conn, uid)
             if not player:
-                await interaction.response.send_message("You don't have a character yet. Use `/mmo start` to make one.", ephemeral=True)
+                await interaction.response.send_message("You don't have a character yet. Use `/start` to make one.", ephemeral=True)
                 return
 
             skills = _get_skills(conn, uid)
@@ -1161,7 +1193,7 @@ class MMO(commands.GroupCog, name="mmo"):
                 status_line += " — **cap reached, collect now!**"
             embed.add_field(name="Activity", value=status_line, inline=False)
         else:
-            embed.add_field(name="Activity", value="Idle — use `/mmo train` to start something.", inline=False)
+            embed.add_field(name="Activity", value="Idle — use `/train` to start something.", inline=False)
 
         if player["backstory"]:
             embed.add_field(name="Backstory", value=player["backstory"], inline=False)
@@ -1170,6 +1202,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo skills ──────────────────────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="skills", description="View all your skill levels.")
     async def skills_cmd(self, interaction: discord.Interaction):
         uid = str(interaction.user.id)
@@ -1177,7 +1210,7 @@ class MMO(commands.GroupCog, name="mmo"):
         try:
             player = _get_player(conn, uid)
             if not player:
-                await interaction.response.send_message("You don't have a character yet. Use `/mmo start` to make one.", ephemeral=True)
+                await interaction.response.send_message("You don't have a character yet. Use `/start` to make one.", ephemeral=True)
                 return
             skills = _get_skills(conn, uid)
         finally:
@@ -1206,6 +1239,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo train ───────────────────────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="train", description="Set your character's idle activity.")
     @app_commands.describe(skill="Which skill to train", action="What to do")
     async def train(self, interaction: discord.Interaction, skill: str, action: str):
@@ -1227,7 +1261,7 @@ class MMO(commands.GroupCog, name="mmo"):
         try:
             player = _get_player(conn, uid)
             if not player:
-                await interaction.response.send_message("You don't have a character yet. Use `/mmo start` to make one.", ephemeral=True)
+                await interaction.response.send_message("You don't have a character yet. Use `/start` to make one.", ephemeral=True)
                 return
 
             skills = _get_skills(conn, uid)
@@ -1335,6 +1369,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo collect ─────────────────────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="collect", description="Collect your offline progress and loot.")
     async def collect(self, interaction: discord.Interaction):
         uid = str(interaction.user.id)
@@ -1342,12 +1377,12 @@ class MMO(commands.GroupCog, name="mmo"):
         try:
             player = _get_player(conn, uid)
             if not player:
-                await interaction.response.send_message("You don't have a character yet. Use `/mmo start` to make one.", ephemeral=True)
+                await interaction.response.send_message("You don't have a character yet. Use `/start` to make one.", ephemeral=True)
                 return
 
             act_row = _get_activity(conn, uid)
             if not act_row:
-                await interaction.response.send_message("You're not doing anything. Use `/mmo train` to start.", ephemeral=True)
+                await interaction.response.send_message("You're not doing anything. Use `/train` to start.", ephemeral=True)
                 return
 
             skills_before = _get_skills(conn, uid)
@@ -1463,7 +1498,7 @@ class MMO(commands.GroupCog, name="mmo"):
         if knocked_out:
             embed.add_field(
                 name="💀 Knocked Out",
-                value="You fought without food and were driven back. Activity stopped — use `/mmo train` to get back out there.",
+                value="You fought without food and were driven back. Activity stopped — use `/train` to get back out there.",
                 inline=False,
             )
         elif fed_ratio < 1.0:
@@ -1492,7 +1527,7 @@ class MMO(commands.GroupCog, name="mmo"):
         if diary_lines:
             embed.add_field(
                 name="Achievement Diaries",
-                value="\n".join(diary_lines) + "\nUse `/mmo achievements claim` to collect rewards.",
+                value="\n".join(diary_lines) + "\nUse `/achievements claim` to collect rewards.",
                 inline=False,
             )
 
@@ -1502,6 +1537,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo stop ────────────────────────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="stop", description="Stop your current activity (collects progress first).")
     async def stop(self, interaction: discord.Interaction):
         uid = str(interaction.user.id)
@@ -1546,6 +1582,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo craft ───────────────────────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="craft", description="Craft an item from materials in your inventory.")
     @app_commands.describe(recipe="What to craft", quantity="How many to make (default: 1)")
     async def craft(self, interaction: discord.Interaction, recipe: str, quantity: int = 1):
@@ -1658,6 +1695,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo inventory ───────────────────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="inventory", description="View your carried items.")
     async def inventory(self, interaction: discord.Interaction):
         uid = str(interaction.user.id)
@@ -1696,6 +1734,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo equip / unequip / gear ──────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="equip", description="Equip an item from your inventory.")
     @app_commands.describe(item="Item to equip")
     async def equip(self, interaction: discord.Interaction, item: str):
@@ -1794,6 +1833,7 @@ class MMO(commands.GroupCog, name="mmo"):
             and current.lower() in ITEMS[r["item_id"]].name.lower()
         ][:25]
 
+    @mmo_only
     @app_commands.command(name="unequip", description="Unequip an item, returning it to your inventory.")
     @app_commands.describe(slot="Slot to unequip")
     async def unequip(self, interaction: discord.Interaction, slot: str):
@@ -1843,6 +1883,7 @@ class MMO(commands.GroupCog, name="mmo"):
             if current.lower() in r["slot"]
         ][:25]
 
+    @mmo_only
     @app_commands.command(name="gear", description="View your equipped items and total stat bonuses.")
     async def gear(self, interaction: discord.Interaction):
         uid = str(interaction.user.id)
@@ -1994,6 +2035,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo faction ─────────────────────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="faction", description="View factions or join one.")
     @app_commands.describe(join="Faction to join (leave blank to just browse)")
     async def faction(self, interaction: discord.Interaction, join: str | None = None):
@@ -2002,7 +2044,7 @@ class MMO(commands.GroupCog, name="mmo"):
         try:
             player = _get_player(conn, uid)
             if not player:
-                await interaction.response.send_message("You don't have a character yet. Use `/mmo start` to make one.", ephemeral=True)
+                await interaction.response.send_message("You don't have a character yet. Use `/start` to make one.", ephemeral=True)
                 return
 
             if join is None:
@@ -2024,9 +2066,9 @@ class MMO(commands.GroupCog, name="mmo"):
 
                 switch_note = ""
                 if player["faction_id"] and player["faction_switch_free"]:
-                    switch_note = "\n*You have one free faction switch available — use `/mmo faction join <name>`.*"
+                    switch_note = "\n*You have one free faction switch available — use `/faction join <name>`.*"
                 elif not player["faction_id"]:
-                    switch_note = "\n*Use `/mmo faction join <name>` to join a faction.*"
+                    switch_note = "\n*Use `/faction join <name>` to join a faction.*"
                 embed = discord.Embed(title="Factions", description=switch_note.strip() or None, color=MMO_COLOR)
                 for f in FACTIONS.values():
                     bonus_names = ", ".join(SKILLS[s].display for s in f.bonus_skills if s in SKILLS)
@@ -2095,6 +2137,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     ORIGIN_CHANGE_COST = 500
 
+    @mmo_only
     @app_commands.command(name="origin", description="Browse origins or change yours for 500 gold.")
     @app_commands.describe(change="Origin to change to (costs 500 gold)")
     async def origin_cmd(self, interaction: discord.Interaction, change: str | None = None):
@@ -2109,9 +2152,9 @@ class MMO(commands.GroupCog, name="mmo"):
             if change is None:
                 no_origin = player["origin_id"] is None
                 desc = (
-                    "You haven't chosen an origin yet — pick one free with `/mmo origin <name>`."
+                    "You haven't chosen an origin yet — pick one free with `/origin <name>`."
                     if no_origin else
-                    f"Change your origin with `/mmo origin <name>` for **{self.ORIGIN_CHANGE_COST} gold**."
+                    f"Change your origin with `/origin <name>` for **{self.ORIGIN_CHANGE_COST} gold**."
                 )
                 embed = discord.Embed(title="Origins", description=desc, color=MMO_COLOR)
                 for o in ORIGINS.values():
@@ -2173,6 +2216,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo roster ───────────────────────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="roster", description="See all players and their factions.")
     async def roster(self, interaction: discord.Interaction):
         conn = get_db()
@@ -2217,6 +2261,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo leaderboard ──────────────────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="leaderboard", description="Top players in a skill.")
     @app_commands.describe(skill="Skill to rank by")
     async def leaderboard(self, interaction: discord.Interaction, skill: str):
@@ -2268,7 +2313,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo lookup ───────────────────────────────────────────────────────────
 
-    lookup_group = app_commands.Group(name="lookup", description="Look up items and skill training info.")
+    lookup_group = MMOGroup(name="lookup", description="Look up items and skill training info.")
 
     @lookup_group.command(name="item", description="Look up an item — how to get it, what it's used for.")
     @app_commands.describe(item="Item to look up")
@@ -2323,7 +2368,7 @@ class MMO(commands.GroupCog, name="mmo"):
                     f"{q}× {ITEMS[i].name if i in ITEMS else i}" for i, q in r.ingredients
                 )
                 skill_disp = SKILLS[r.skill].display if r.skill in SKILLS else r.skill
-                lines.append(f"`/mmo craft {r.id}` — {ing} (lv {r.level_req} {skill_disp})")
+                lines.append(f"`/craft {r.id}` — {ing} (lv {r.level_req} {skill_disp})")
             embed.add_field(name="Crafted via", value="\n".join(lines), inline=False)
 
         # Activities that consume it
@@ -2339,7 +2384,7 @@ class MMO(commands.GroupCog, name="mmo"):
         used_in = [r for r in RECIPES.values() if any(i == item for i, _ in r.ingredients)]
         if used_in:
             lines = [
-                f"`/mmo craft {r.id}` → {ITEMS[r.output_item].name if r.output_item in ITEMS else r.output_item}"
+                f"`/craft {r.id}` → {ITEMS[r.output_item].name if r.output_item in ITEMS else r.output_item}"
                 for r in used_in[:5]
             ]
             embed.add_field(name="Used in recipes", value="\n".join(lines), inline=False)
@@ -2422,10 +2467,10 @@ class MMO(commands.GroupCog, name="mmo"):
                 rec_lines.append(f"**Lv {r.level_req}** — {output} · {ing} · {r.xp_reward} XP")
             full = "\n".join(rec_lines)
             if len(full) <= 1024:
-                embed.add_field(name="Craftable Items (`/mmo craft`)", value=full, inline=False)
+                embed.add_field(name="Craftable Items (`/craft`)", value=full, inline=False)
             else:
                 mid = len(rec_lines) // 2
-                embed.add_field(name="Craftable Items (`/mmo craft`)", value="\n".join(rec_lines[:mid]), inline=False)
+                embed.add_field(name="Craftable Items (`/craft`)", value="\n".join(rec_lines[:mid]), inline=False)
                 embed.add_field(name="\u200b", value="\n".join(rec_lines[mid:]), inline=False)
 
         if related_quests:
@@ -2450,6 +2495,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo guide ────────────────────────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="guide", description="Browse the Veilwatch player guide.")
     @app_commands.describe(topic="Topic to open (optional — defaults to Getting Started)")
     async def guide(self, interaction: discord.Interaction, topic: str | None = None):
@@ -2470,6 +2516,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo contracts ────────────────────────────────────────────────────────
 
+    @mmo_only
     @app_commands.command(name="contracts", description="View your daily contract board.")
     async def contracts_cmd(self, interaction: discord.Interaction):
         uid = str(interaction.user.id)
@@ -2477,7 +2524,7 @@ class MMO(commands.GroupCog, name="mmo"):
         try:
             player = _get_player(conn, uid)
             if not player:
-                await interaction.response.send_message("No character yet. Use `/mmo start`.", ephemeral=True)
+                await interaction.response.send_message("No character yet. Use `/start`.", ephemeral=True)
                 return
             skills = _get_skills(conn, uid)
             board = _get_or_generate_contracts(conn, uid, skills)
@@ -2536,7 +2583,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo loadout ──────────────────────────────────────────────────────────
 
-    loadout_group = app_commands.Group(
+    loadout_group = MMOGroup(
         name="loadout",
         description="Save and swap equipment loadouts.",
     )
@@ -2561,7 +2608,7 @@ class MMO(commands.GroupCog, name="mmo"):
             ).fetchone()["n"]
             if count >= LOADOUT_MAX_SLOTS:
                 await interaction.response.send_message(
-                    f"You already have {LOADOUT_MAX_SLOTS} loadouts. Delete one first with `/mmo loadout delete`.",
+                    f"You already have {LOADOUT_MAX_SLOTS} loadouts. Delete one first with `/loadout delete`.",
                     ephemeral=True,
                 )
                 return
@@ -2706,7 +2753,7 @@ class MMO(commands.GroupCog, name="mmo"):
             title=f"Loadouts ({len(rows)}/{LOADOUT_MAX_SLOTS} slots)", color=MMO_COLOR
         )
         if not rows:
-            embed.description = "No loadouts saved. Use `/mmo loadout save <name>`."
+            embed.description = "No loadouts saved. Use `/loadout save <name>`."
         else:
             for row in rows:
                 gear = json.loads(row["gear_json"])
@@ -2764,10 +2811,10 @@ class MMO(commands.GroupCog, name="mmo"):
         embed.add_field(
             name="Getting started",
             value=(
-                "`/mmo start` — create your character\n"
-                "`/mmo train` — set your idle activity\n"
-                "`/mmo collect` — collect offline progress\n"
-                "`/mmo faction join` — pledge to a faction"
+                "`/start` — create your character\n"
+                "`/train` — set your idle activity\n"
+                "`/collect` — collect offline progress\n"
+                "`/faction join` — pledge to a faction"
             ),
             inline=False,
         )
@@ -2783,9 +2830,9 @@ class MMO(commands.GroupCog, name="mmo"):
         embed.add_field(
             name="Other commands",
             value=(
-                "`/mmo status` · `/mmo skills` · `/mmo inventory`\n"
-                "`/mmo gear` · `/mmo equip` · `/mmo roster`\n"
-                "`/mmo market listings` · `/mmo market sell`"
+                "`/status` · `/skills` · `/inventory`\n"
+                "`/gear` · `/equip` · `/roster`\n"
+                "`/market listings` · `/market sell`"
             ),
             inline=False,
         )
@@ -2802,7 +2849,15 @@ class MMO(commands.GroupCog, name="mmo"):
         finally:
             conn.close()
 
-    # ── /mmo admin (staff) ────────────────────────────────────────────────────
+    async def _market_post(self, text: str) -> None:
+        val = self._get_config("channel_market")
+        if not val:
+            return
+        ch = self.bot.get_channel(int(val))
+        if ch:
+            await ch.send(text)
+
+    # ── admin (staff) ─────────────────────────────────────────────────────────
 
     admin_group = app_commands.Group(
         name="admin",
@@ -2857,7 +2912,7 @@ class MMO(commands.GroupCog, name="mmo"):
         channel_id = self._get_config("channel_settlement_news")
         if not channel_id:
             await interaction.response.send_message(
-                "Channels not configured. Run `/mmo admin setup` first.", ephemeral=True
+                "Channels not configured. Run `/admin setup` first.", ephemeral=True
             )
             return
         channel = self.bot.get_channel(int(channel_id))
@@ -2876,7 +2931,7 @@ class MMO(commands.GroupCog, name="mmo"):
         channel_id = self._get_config("channel_settlement_news")
         if not channel_id:
             await interaction.response.send_message(
-                "Settlement news channel not configured. Run `/mmo admin setup` first.", ephemeral=True
+                "Settlement news channel not configured. Run `/admin setup` first.", ephemeral=True
             )
             return
         channel = self.bot.get_channel(int(channel_id))
@@ -2900,7 +2955,7 @@ class MMO(commands.GroupCog, name="mmo"):
         channel_id = self._get_config("channel_settlement_news")
         if not channel_id:
             await interaction.response.send_message(
-                "Settlement news channel not configured. Run `/mmo admin setup` first.", ephemeral=True
+                "Settlement news channel not configured. Run `/admin setup` first.", ephemeral=True
             )
             return
 
@@ -2944,9 +2999,44 @@ class MMO(commands.GroupCog, name="mmo"):
             ephemeral=True,
         )
 
-    # ── /mmo market ───────────────────────────────────────────────────────────
+    @admin_group.command(name="set-channels", description="Set which channel(s) MMO commands are restricted to.")
+    @app_commands.describe(channels="One or more channels (mention them)")
+    async def admin_set_channels(self, interaction: discord.Interaction, channels: str):
+        ids = [str(c.id) for c in interaction.message.channel_mentions] if interaction.message else []
+        # Parse mentions from the string manually if needed
+        import re
+        ids = list(dict.fromkeys(re.findall(r'<#(\d+)>', channels)))
+        if not ids:
+            await interaction.response.send_message(
+                "Mention the channel(s) to restrict MMO commands to, e.g. `#mmo-commands`.",
+                ephemeral=True,
+            )
+            return
+        conn = get_db()
+        try:
+            conn.execute(
+                "INSERT INTO mmo_config (key, value) VALUES ('mmo_channels', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (",".join(ids),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        names = " ".join(f"<#{i}>" for i in ids)
+        await interaction.response.send_message(f"MMO commands are now restricted to: {names}", ephemeral=True)
 
-    market_group = app_commands.Group(
+    @admin_group.command(name="clear-channels", description="Remove channel restrictions — MMO commands usable anywhere.")
+    async def admin_clear_channels(self, interaction: discord.Interaction):
+        conn = get_db()
+        try:
+            conn.execute("DELETE FROM mmo_config WHERE key = 'mmo_channels'")
+            conn.commit()
+        finally:
+            conn.close()
+        await interaction.response.send_message("Channel restriction removed. MMO commands can be used anywhere.", ephemeral=True)
+
+    # ── market ────────────────────────────────────────────────────────────────
+
+    market_group = MMOGroup(
         name="market",
         description="Buy and sell items with other players.",
     )
@@ -2976,7 +3066,7 @@ class MMO(commands.GroupCog, name="mmo"):
             ).fetchone()["n"]
             if active_count >= max_slots:
                 await interaction.response.send_message(
-                    f"You're at {max_slots} open orders. Cancel one first with `/mmo market cancel`.", ephemeral=True
+                    f"You're at {max_slots} open orders. Cancel one first with `/market cancel`.", ephemeral=True
                 )
                 return
 
@@ -2999,6 +3089,7 @@ class MMO(commands.GroupCog, name="mmo"):
             # Auto-match with existing buy orders (highest price first)
             remaining = quantity
             filled_lines = []
+            buyer_notifs: list[tuple[str, int, int]] = []  # (buyer_id, qty, price_ea)
             buy_orders = conn.execute(
                 """SELECT * FROM market_listings
                    WHERE order_type='buy' AND item_id=? AND price_each>=? AND active=1
@@ -3023,6 +3114,7 @@ class MMO(commands.GroupCog, name="mmo"):
                 else:
                     conn.execute("UPDATE market_listings SET quantity=? WHERE id=?", (new_qty, order["id"]))
                 filled_lines.append(f"Filled {t:,}× buy order at {order['price_each']}g ea → +{gold_earned:,}g")
+                buyer_notifs.append((order["seller_id"], t, price))
                 remaining -= t
 
             if remaining > 0:
@@ -3041,6 +3133,11 @@ class MMO(commands.GroupCog, name="mmo"):
         if remaining > 0:
             lines.append(f"{remaining:,}× {item_name} listed at {price}g each — waiting for buyers.")
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+        for buyer_id, qty, price_ea in buyer_notifs:
+            await self._market_post(
+                f"📦 <@{buyer_id}> your buy order for **{qty:,}× {item_name}** was filled at {price_ea}g each."
+            )
 
     @market_sell.autocomplete("item")
     async def market_sell_autocomplete(self, interaction: discord.Interaction, current: str):
@@ -3089,7 +3186,7 @@ class MMO(commands.GroupCog, name="mmo"):
             ).fetchone()["n"]
             if active_count >= max_slots:
                 await interaction.response.send_message(
-                    f"You're at {max_slots} open orders. Cancel one first with `/mmo market cancel`.", ephemeral=True
+                    f"You're at {max_slots} open orders. Cancel one first with `/market cancel`.", ephemeral=True
                 )
                 return
 
@@ -3113,6 +3210,7 @@ class MMO(commands.GroupCog, name="mmo"):
             # Auto-match with existing sell orders (lowest price first)
             remaining = quantity
             filled_lines = []
+            seller_notifs: list[tuple[str, int, int]] = []  # (seller_id, qty, price_ea)
             sell_orders = conn.execute(
                 """SELECT * FROM market_listings
                    WHERE order_type='sell' AND item_id=? AND price_each<=? AND active=1
@@ -3139,6 +3237,7 @@ class MMO(commands.GroupCog, name="mmo"):
                     f"Bought {t:,}× at {sell_price}g ea"
                     + (f" (saved {refund:,}g)" if refund > 0 else "")
                 )
+                seller_notifs.append((order["seller_id"], t, sell_price))
                 remaining -= t
 
             if remaining > 0:
@@ -3158,6 +3257,11 @@ class MMO(commands.GroupCog, name="mmo"):
             reserved = remaining * max_price
             lines.append(f"Buy order open: {remaining:,}× {item_name} at up to {max_price}g each ({reserved:,}g reserved).")
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+        for seller_id, qty, price_ea in seller_notifs:
+            await self._market_post(
+                f"💰 <@{seller_id}> your sell listing of **{qty:,}× {item_name}** sold at {price_ea}g each (+{qty * price_ea:,}g)."
+            )
 
     @market_buy.autocomplete("item")
     async def market_buy_autocomplete(self, interaction: discord.Interaction, current: str):
@@ -3311,7 +3415,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     SHOP_RATE = 0.60  # Fraction of item.value paid out
 
-    shop_group = app_commands.Group(
+    shop_group = MMOGroup(
         name="shop",
         description="Sell items to the settlement store.",
     )
@@ -3409,7 +3513,7 @@ class MMO(commands.GroupCog, name="mmo"):
         else:
             embed = discord.Embed(
                 title="Settlement Store — Buy Prices",
-                description=f"The store pays **{int(self.SHOP_RATE * 100)}%** of an item's base value.\nUse `/mmo shop prices <item>` to check a specific item.",
+                description=f"The store pays **{int(self.SHOP_RATE * 100)}%** of an item's base value.\nUse `/shop prices <item>` to check a specific item.",
                 color=MMO_COLOR,
             )
             # Show a few representative prices by category
@@ -3433,7 +3537,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo quest ───────────────────────────────────────────────────────────
 
-    quest_group = app_commands.Group(
+    quest_group = MMOGroup(
         name="quest",
         description="Browse and advance quests.",
     )
@@ -3508,7 +3612,7 @@ class MMO(commands.GroupCog, name="mmo"):
     @app_commands.describe(quest="Quest to view")
     async def quest_view(self, interaction: discord.Interaction, quest: str):
         if quest not in QUESTS:
-            await interaction.response.send_message("Unknown quest. Use `/mmo quest list` to see all quests.", ephemeral=True)
+            await interaction.response.send_message("Unknown quest. Use `/quest list` to see all quests.", ephemeral=True)
             return
         q = QUESTS[quest]
         uid = str(interaction.user.id)
@@ -3603,7 +3707,7 @@ class MMO(commands.GroupCog, name="mmo"):
     @app_commands.describe(quest="Quest to work on")
     async def quest_advance(self, interaction: discord.Interaction, quest: str):
         if quest not in QUESTS:
-            await interaction.response.send_message("Unknown quest. Use `/mmo quest list` to see all quests.", ephemeral=True)
+            await interaction.response.send_message("Unknown quest. Use `/quest list` to see all quests.", ephemeral=True)
             return
         q = QUESTS[quest]
         uid = str(interaction.user.id)
@@ -3767,7 +3871,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
     # ── /mmo achievements ────────────────────────────────────────────────────
 
-    achievements_group = app_commands.Group(
+    achievements_group = MMOGroup(
         name="achievements",
         description="Achievement diaries — complete sets of tasks for rewards.",
     )
@@ -3795,7 +3899,7 @@ class MMO(commands.GroupCog, name="mmo"):
 
         embed = discord.Embed(
             title="Achievement Diaries",
-            description="Complete all tasks in a tier, then `/mmo achievements claim` for the reward.",
+            description="Complete all tasks in a tier, then `/achievements claim` for the reward.",
             color=MMO_COLOR,
         )
         for diary in DIARIES.values():
