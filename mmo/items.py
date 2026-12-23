@@ -168,6 +168,15 @@ ITEMS: dict[str, Item] = {i.id: i for i in [
     Item("dragonhide",      "Dragonhide",     "Tough hide from a great beast.","material", value=100),
     Item("enchanted_cloth", "Enchanted Cloth","Cloth suffused with residual magic.", "material", value=30),
 
+    # ── Arrow components ──────────────────────────────────────────────────────
+    Item("feathers",           "Feathers",           "Bird feathers for fletching.",            "material", value=1),
+    Item("arrow_shaft",        "Arrow Shaft",        "A fletched wooden shaft.",                "material", value=1),
+    Item("bronze_arrowhead",   "Bronze Arrowhead",   "A rough bronze arrowhead.",               "material", value=1),
+    Item("iron_arrowhead",     "Iron Arrowhead",     "A sharp iron arrowhead.",                 "material", value=3),
+    Item("steel_arrowhead",    "Steel Arrowhead",    "A sturdy steel arrowhead.",               "material", value=7),
+    Item("mithril_arrowhead",  "Mithril Arrowhead",  "A lightweight mithril arrowhead.",        "material", value=20),
+    Item("adamant_arrowhead",  "Adamant Arrowhead",  "An extremely hard adamant arrowhead.",    "material", value=60),
+
     # ── Ammunition ────────────────────────────────────────────────────────────
     Item("bronze_arrows",  "Bronze Arrows",  "Bronze-tipped arrows.",         "material", value=2),
     Item("iron_arrows",    "Iron Arrows",    "Iron-tipped arrows.",           "material", value=5),

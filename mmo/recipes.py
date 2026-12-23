@@ -21,6 +21,13 @@ class Recipe:
 
 RECIPES: dict[str, Recipe] = {r.id: r for r in [
 
+    # ── Smithing — Arrowheads ─────────────────────────────────────────────────
+    Recipe("bronze_arrowhead",  "bronze_arrowhead",  10, "smithing",  1,  10, (("bronze_bar",  1),)),
+    Recipe("iron_arrowhead",    "iron_arrowhead",    10, "smithing",  15, 20, (("iron_bar",    1),)),
+    Recipe("steel_arrowhead",   "steel_arrowhead",   10, "smithing",  30, 35, (("steel_bar",   1),)),
+    Recipe("mithril_arrowhead", "mithril_arrowhead", 10, "smithing",  50, 65, (("mithril_bar", 1),)),
+    Recipe("adamant_arrowhead", "adamant_arrowhead", 10, "smithing",  70, 95, (("adamant_bar", 1),)),
+
     # ── Smithing — Weapons ────────────────────────────────────────────────────
     Recipe("bronze_sword",  "bronze_sword",  1, "smithing",  1,  25,  (("bronze_bar",  1),)),
     Recipe("iron_sword",    "iron_sword",    1, "smithing",  15, 50,  (("iron_bar",    1),)),

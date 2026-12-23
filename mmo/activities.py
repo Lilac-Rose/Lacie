@@ -60,6 +60,10 @@ def enemy(name, description, xp_mult=1.0, loot_mult=1.0, hp_mult=1.0, weight=10)
 ACTIVITIES: dict[str, Activity] = {a.id: a for a in [
 
     # ── Foraging (wood, plants) ───────────────────────────────────────────────
+    Activity("trapping",        "Trapping",            "foraging",    xp_per_hour=350,  level_req=1,
+             description="Set snares around the settlement to catch small game.",
+             loot_table=(drop("feathers", 15, 40, 1.0), drop("bones", 2, 6, 0.4))),
+
     Activity("scrub_trees",    "Scrub Trees",         "foraging",    xp_per_hour=600,  level_req=1,
              description="Thin, common trees at the edge of the settlement.",
              loot_table=(drop("logs", 25, 60, 1.0),)),
@@ -250,7 +254,7 @@ ACTIVITIES: dict[str, Activity] = {a.id: a for a in [
 
     Activity("goblin_camp",    "Goblin Camp",         "swordplay",   xp_per_hour=1400, level_req=5,
              description="A disorganised goblin camp on the outskirts.",
-             loot_table=(drop("bones", 15, 30, 1.0), drop("gold", 15, 50, 1.0), drop("bronze_arrows", 5, 20, 0.6)),
+             loot_table=(drop("bones", 15, 30, 1.0), drop("gold", 15, 50, 1.0), drop("bronze_arrows", 5, 20, 0.6), drop("feathers", 5, 15, 0.5)),
              hp_per_hour=12,
              combat_area=True,
              consumes_ranged=(("iron_arrows", 20),),
@@ -278,7 +282,7 @@ ACTIVITIES: dict[str, Activity] = {a.id: a for a in [
 
     Activity("bandit_ruins",   "Bandit Ruins",        "swordplay",   xp_per_hour=3500, level_req=30,
              description="Organised bandits who've claimed the old ruins.",
-             loot_table=(drop("bones", 10, 20, 1.0), drop("gold", 60, 150, 1.0), drop("iron_arrows", 5, 15, 0.5), drop("steel_arrows", 2, 8, 0.3)),
+             loot_table=(drop("bones", 10, 20, 1.0), drop("gold", 60, 150, 1.0), drop("iron_arrows", 5, 15, 0.5), drop("steel_arrows", 2, 8, 0.3), drop("feathers", 8, 20, 0.6)),
              hp_per_hour=45,
              combat_area=True,
              consumes_ranged=(("steel_arrows", 18),),
@@ -350,20 +354,35 @@ ACTIVITIES: dict[str, Activity] = {a.id: a for a in [
              loot_table=(drop("water_rune", 8, 20, 1.0), drop("air_rune", 10, 25, 1.0), drop("enchanted_cloth", 4, 10, 0.8))),
 
     # ── Carpentry ─────────────────────────────────────────────────────────────
+    Activity("cut_shafts",       "Cut Arrow Shafts",    "carpentry",    xp_per_hour=500,  level_req=1,
+             description="Cut and fletch log shafts for arrows.",
+             loot_table=(drop("arrow_shaft", 50, 100, 1.0),),
+             consumes=(("logs", 20), ("feathers", 12))),
+
     Activity("fletch_bronze",    "Fletch Bronze Arrows","carpentry",    xp_per_hour=600,  level_req=1,
-             description="Cut log shafts and fit bronze tips into arrows.",
+             description="Fit bronze arrowheads onto arrow shafts.",
              loot_table=(drop("bronze_arrows", 50, 100, 1.0),),
-             consumes=(("logs", 20), ("bronze_bar", 5))),
+             consumes=(("arrow_shaft", 30), ("bronze_arrowhead", 30))),
 
     Activity("fletch_iron",      "Fletch Iron Arrows",  "carpentry",    xp_per_hour=1200, level_req=20,
-             description="Craft iron-tipped arrows from oak shafts.",
+             description="Fit iron arrowheads onto arrow shafts.",
              loot_table=(drop("iron_arrows", 35, 75, 1.0),),
-             consumes=(("oak_logs", 15), ("iron_bar", 4))),
+             consumes=(("arrow_shaft", 25), ("iron_arrowhead", 25))),
 
     Activity("fletch_steel",     "Fletch Steel Arrows", "carpentry",    xp_per_hour=2000, level_req=35,
-             description="Craft steel-tipped arrows from willow shafts.",
+             description="Fit steel arrowheads onto arrow shafts.",
              loot_table=(drop("steel_arrows", 25, 55, 1.0),),
-             consumes=(("willow_logs", 12), ("steel_bar", 3))),
+             consumes=(("arrow_shaft", 20), ("steel_arrowhead", 20))),
+
+    Activity("fletch_mithril",   "Fletch Mithril Arrows","carpentry",   xp_per_hour=3000, level_req=50,
+             description="Fit mithril arrowheads onto reinforced shafts.",
+             loot_table=(drop("mithril_arrows", 15, 35, 1.0),),
+             consumes=(("arrow_shaft", 15), ("mithril_arrowhead", 15))),
+
+    Activity("fletch_adamant",   "Fletch Adamant Arrows","carpentry",   xp_per_hour=4500, level_req=70,
+             description="Fit adamantite arrowheads onto hardened shafts.",
+             loot_table=(drop("adamant_arrows", 10, 25, 1.0),),
+             consumes=(("arrow_shaft", 10), ("adamant_arrowhead", 10))),
 ]}
 
 # Activities grouped by skill, sorted by level requirement
