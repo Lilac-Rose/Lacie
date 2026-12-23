@@ -21,7 +21,7 @@ from discord.ext import commands, tasks
 
 from utils.logger import get_logger
 from .database import get_db, init_db
-from .skills import SKILLS, SKILL_NAMES, STARTING_XP, OFFLINE_CAP_HOURS, COMBAT_SKILLS, ENDURANCE_XP_RATIO, level_from_xp, xp_for_level, xp_to_next_level
+from .skills import SKILLS, SKILL_NAMES, STARTING_XP, OFFLINE_CAP_HOURS, COMBAT_SKILLS, ENDURANCE_XP_RATIO, level_from_xp, xp_for_level, xp_to_next_level, LEVEL_CAP
 from .items import ITEMS
 from .activities import ACTIVITIES, BY_SKILL
 from .factions import FACTIONS, get_xp_rate
@@ -229,12 +229,27 @@ def _add_item(conn, user_id: str, item_id: str, qty: int):
 def _skill_bar(xp: int, width: int = 10) -> str:
     """A simple text progress bar showing progress toward the next level."""
     level = level_from_xp(xp)
-    if level >= 99:
+    if level >= LEVEL_CAP:
         return "█" * width
     needed = xp_for_level(level + 1) - xp_for_level(level)
     progress = xp - xp_for_level(level)
     filled = int((progress / needed) * width)
     return "█" * filled + "░" * (width - filled)
+
+
+def _fmt_xp(skill: str, xp_before: int, xp_after: int) -> str:
+    """Format an XP gain line with optional level-up and progress-to-next info."""
+    gained = xp_after - xp_before
+    lvl_before = level_from_xp(xp_before)
+    lvl_after  = level_from_xp(xp_after)
+    skill_name = SKILLS[skill].display if skill in SKILLS else skill
+    line = f"+{gained:,} {skill_name} XP (level {lvl_after})"
+    if lvl_after > lvl_before:
+        line += f"\n🎉 **Level up!** {lvl_before} → {lvl_after}"
+    if lvl_after < LEVEL_CAP:
+        to_next = xp_to_next_level(xp_after)
+        line += f"\n_{to_next:,} XP to level {lvl_after + 1}_"
+    return line
 
 
 def _calculate_rewards(act_row, faction_id: str | None = None, conn=None) -> tuple[int, dict[str, int], dict[str, int], float]:
@@ -1020,6 +1035,26 @@ def _check_achievement_task(conn, uid: str, task) -> tuple[bool, str]:
     return False, "Unknown task type"
 
 
+def _diary_ready_lines(conn, uid: str) -> list[str]:
+    """Return one line per diary tier that is now fully completable but unclaimed."""
+    claimed = {
+        (r["diary_id"], r["tier"])
+        for r in conn.execute(
+            "SELECT diary_id, tier FROM achievement_completions WHERE user_id = ?", (uid,)
+        ).fetchall()
+    }
+    lines = []
+    for d in DIARIES.values():
+        for tier_obj in d.tiers:
+            if (d.id, tier_obj.name) in claimed:
+                continue
+            if all(_check_achievement_task(conn, uid, t)[0] for t in tier_obj.tasks):
+                lines.append(
+                    f"🏆 **{d.name} — {tier_obj.name}** ready to claim!"
+                )
+    return lines
+
+
 # ── Cog ──────────────────────────────────────────────────────────────────────
 
 class MMO(commands.GroupCog, name="mmo"):
@@ -1261,7 +1296,7 @@ class MMO(commands.GroupCog, name="mmo"):
         if prev_summary:
             embed.add_field(name="Collected from previous", value=prev_summary, inline=False)
 
-        await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @train.autocomplete("skill")
     async def train_skill_autocomplete(self, interaction: discord.Interaction, current: str):
@@ -1363,22 +1398,14 @@ class MMO(commands.GroupCog, name="mmo"):
             color=MMO_COLOR,
         )
 
-        # XP field with level-up detection
-        lvl_before = level_from_xp(skills_before.get(skill, 0))
-        lvl_after  = level_from_xp(skills_after.get(skill, 0))
-        xp_line = f"+{xp_gained:,} {SKILLS[skill].display} XP (level {lvl_after})"
-        if lvl_after > lvl_before:
-            xp_line += f"\n🎉 **Level up!** {lvl_before} → {lvl_after}"
+        # XP field with level-up detection and progress
+        xp_line = _fmt_xp(skill, skills_before.get(skill, 0), skills_after.get(skill, 0))
         embed.add_field(name="XP", value=xp_line, inline=False)
 
         # HP XP if combat
         if skill in COMBAT_SKILLS:
             hp_xp = int(xp_gained * ENDURANCE_XP_RATIO)
-            hp_before = level_from_xp(skills_before.get("endurance", 0))
-            hp_after  = level_from_xp(skills_after.get("endurance", 0))
-            hp_line = f"+{hp_xp:,} Hitpoints XP (level {hp_after})"
-            if hp_after > hp_before:
-                hp_line += f"\n🎉 **Level up!** {hp_before} → {hp_after}"
+            hp_line = _fmt_xp("endurance", skills_before.get("endurance", 0), skills_after.get("endurance", 0))
             embed.add_field(name="\u200b", value=hp_line, inline=False)
 
         # Loot
@@ -1423,6 +1450,19 @@ class MMO(commands.GroupCog, name="mmo"):
                     f"✅ **{c['target_qty']:,}× {iname}** → {c['reward_xp']:,} XP · {c['reward_gold']:,}g"
                 )
             embed.add_field(name="Contracts Completed!", value="\n".join(cc_lines), inline=False)
+
+        # Achievement diary notifications
+        conn2 = get_db()
+        try:
+            diary_lines = _diary_ready_lines(conn2, uid)
+        finally:
+            conn2.close()
+        if diary_lines:
+            embed.add_field(
+                name="Achievement Diaries",
+                value="\n".join(diary_lines) + "\nUse `/mmo achievements claim` to collect rewards.",
+                inline=False,
+            )
 
         footer = "Activity stopped — use /mmo train to restart." if knocked_out else "Activity continues. Come back in up to 12h to collect again."
         embed.set_footer(text=footer)
@@ -1538,15 +1578,10 @@ class MMO(commands.GroupCog, name="mmo"):
         output_name = output_def.name if output_def else recipe_def.output_item
         skill_display = SKILLS[recipe_def.skill].display if recipe_def.skill in SKILLS else recipe_def.skill
 
-        lvl_before = level_from_xp(skills.get(recipe_def.skill, 0))
-        lvl_after  = level_from_xp(skills_after.get(recipe_def.skill, 0))
-
         embed = discord.Embed(title=f"Crafted — {output_name}", color=MMO_COLOR)
         embed.add_field(name="Output", value=f"{total_output:,}× {output_name}", inline=True)
-        xp_line = f"+{total_xp:,} {skill_display} XP (level {lvl_after})"
-        if lvl_after > lvl_before:
-            xp_line += f"\n🎉 **Level up!** {lvl_before} → {lvl_after}"
-        embed.add_field(name="XP", value=xp_line, inline=True)
+        xp_line = _fmt_xp(recipe_def.skill, skills.get(recipe_def.skill, 0), skills_after.get(recipe_def.skill, 0))
+        embed.add_field(name="XP", value=xp_line, inline=False)
 
         ing_lines = []
         for item_id, qty in recipe_def.ingredients:
@@ -2870,18 +2905,15 @@ class MMO(commands.GroupCog, name="mmo"):
         description="Buy and sell items with other players.",
     )
 
-    @market_group.command(name="sell", description="List an item for sale on the market.")
-    @app_commands.describe(item="Item to sell", quantity="How many", price="Gold per item")
+    @market_group.command(name="sell", description="Place a sell order — items held until matched or cancelled.")
+    @app_commands.describe(item="Item to sell", quantity="How many", price="Minimum gold per item")
     async def market_sell(self, interaction: discord.Interaction, item: str, quantity: int, price: int):
         if quantity <= 0 or price <= 0:
             await interaction.response.send_message("Quantity and price must be positive.", ephemeral=True)
             return
-
-        if item in MARKET_BLOCKLIST:
-            await interaction.response.send_message(
-                f"**{ITEMS[item].name if item in ITEMS else item}** cannot be listed on the market.",
-                ephemeral=True,
-            )
+        if item in MARKET_BLOCKLIST or item not in ITEMS:
+            name = ITEMS[item].name if item in ITEMS else item
+            await interaction.response.send_message(f"**{name}** can't be listed on the market.", ephemeral=True)
             return
 
         uid = str(interaction.user.id)
@@ -2892,21 +2924,13 @@ class MMO(commands.GroupCog, name="mmo"):
                 await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
                 return
 
-            if item not in ITEMS:
-                await interaction.response.send_message(f"Unknown item `{item}`.", ephemeral=True)
-                return
-
-            # Dustroad perk: 7 market slots instead of 6
             max_slots = 7 if player["faction_id"] == "dustroad" else MARKET_MAX_LISTINGS
-
             active_count = conn.execute(
                 "SELECT COUNT(*) AS n FROM market_listings WHERE seller_id = ? AND active = 1", (uid,)
             ).fetchone()["n"]
             if active_count >= max_slots:
                 await interaction.response.send_message(
-                    f"You're using all {max_slots} listing slots. "
-                    f"Delist something first with `/mmo market delist`.",
-                    ephemeral=True,
+                    f"You're at {max_slots} open orders. Cancel one first with `/mmo market cancel`.", ephemeral=True
                 )
                 return
 
@@ -2916,29 +2940,61 @@ class MMO(commands.GroupCog, name="mmo"):
             have = inv_row["quantity"] if inv_row else 0
             if have < quantity:
                 await interaction.response.send_message(
-                    f"You only have {have}× {ITEMS[item].name}.", ephemeral=True
+                    f"You only have {have:,}× {ITEMS[item].name}.", ephemeral=True
                 )
                 return
 
+            # Reserve items immediately
             conn.execute(
                 "UPDATE inventory SET quantity = quantity - ? WHERE user_id = ? AND item_id = ?",
                 (quantity, uid, item),
             )
-            conn.execute(
-                "INSERT INTO market_listings (seller_id, item_id, quantity, price_each) VALUES (?, ?, ?, ?)",
-                (uid, item, quantity, price),
-            )
+
+            # Auto-match with existing buy orders (highest price first)
+            remaining = quantity
+            filled_lines = []
+            buy_orders = conn.execute(
+                """SELECT * FROM market_listings
+                   WHERE order_type='buy' AND item_id=? AND price_each>=? AND active=1
+                   ORDER BY price_each DESC, listed_at ASC""",
+                (item, price),
+            ).fetchall()
+            for order in buy_orders:
+                if remaining == 0:
+                    break
+                t = min(remaining, order["quantity"])
+                # Sell at the buyer's offer price (seller always gets ≥ their ask)
+                gold_earned = order["price_each"] * t
+                _add_item(conn, uid, "gold", gold_earned)
+                _add_item(conn, order["seller_id"], item, t)
+                # Refund excess reserved gold to buyer (buyer paid max, we charge sell price)
+                refund = (order["price_each"] - price) * t
+                if refund > 0:
+                    _add_item(conn, order["seller_id"], "gold", refund)
+                new_qty = order["quantity"] - t
+                if new_qty == 0:
+                    conn.execute("UPDATE market_listings SET active=0, quantity=0 WHERE id=?", (order["id"],))
+                else:
+                    conn.execute("UPDATE market_listings SET quantity=? WHERE id=?", (new_qty, order["id"]))
+                filled_lines.append(f"Filled {t:,}× buy order at {order['price_each']}g ea → +{gold_earned:,}g")
+                remaining -= t
+
+            if remaining > 0:
+                conn.execute(
+                    "INSERT INTO market_listings (seller_id, item_id, quantity, price_each, order_type) VALUES (?, ?, ?, ?, 'sell')",
+                    (uid, item, remaining, price),
+                )
             conn.commit()
-            slots_left = max_slots - active_count - 1
         finally:
             conn.close()
 
-        total = quantity * price
-        await interaction.response.send_message(
-            f"Listed **{quantity}× {ITEMS[item].name}** at {price}g each ({total}g total). "
-            f"({slots_left} listing slot{'s' if slots_left != 1 else ''} remaining)",
-            ephemeral=True,
-        )
+        item_name = ITEMS[item].name
+        lines = []
+        if filled_lines:
+            lines += filled_lines
+        if remaining > 0:
+            lines.append(f"{remaining:,}× {item_name} listed at {price}g each — waiting for buyers.")
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
     @market_sell.autocomplete("item")
     async def market_sell_autocomplete(self, interaction: discord.Interaction, current: str):
@@ -2946,84 +3002,175 @@ class MMO(commands.GroupCog, name="mmo"):
         conn = get_db()
         try:
             rows = conn.execute(
-                "SELECT item_id FROM inventory WHERE user_id = ? AND quantity > 0", (uid,)
+                "SELECT item_id, quantity FROM inventory WHERE user_id = ? AND quantity > 0", (uid,)
             ).fetchall()
         finally:
             conn.close()
         return [
             app_commands.Choice(
-                name=ITEMS[r["item_id"]].name if r["item_id"] in ITEMS else r["item_id"],
+                name=f"{ITEMS[r['item_id']].name} ({r['quantity']:,})"
+                     if r["item_id"] in ITEMS else r["item_id"],
                 value=r["item_id"],
             )
             for r in rows
             if r["item_id"] not in MARKET_BLOCKLIST
-            and current.lower() in (ITEMS[r["item_id"]].name.lower() if r["item_id"] in ITEMS else r["item_id"])
+            and r["item_id"] in ITEMS
+            and current.lower() in ITEMS[r["item_id"]].name.lower()
         ][:25]
 
-    @market_group.command(name="listings", description="Browse active market listings.")
+    @market_group.command(name="buy", description="Place a buy order — gold held until matched or cancelled.")
+    @app_commands.describe(item="Item to buy", quantity="How many", max_price="Max gold per item you'll pay")
+    async def market_buy(self, interaction: discord.Interaction, item: str, quantity: int, max_price: int):
+        if quantity <= 0 or max_price <= 0:
+            await interaction.response.send_message("Quantity and price must be positive.", ephemeral=True)
+            return
+        if item in MARKET_BLOCKLIST or item not in ITEMS:
+            name = ITEMS[item].name if item in ITEMS else item
+            await interaction.response.send_message(f"**{name}** can't be bought on the market.", ephemeral=True)
+            return
+
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+
+            max_slots = 7 if player["faction_id"] == "dustroad" else MARKET_MAX_LISTINGS
+            active_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM market_listings WHERE seller_id = ? AND active = 1", (uid,)
+            ).fetchone()["n"]
+            if active_count >= max_slots:
+                await interaction.response.send_message(
+                    f"You're at {max_slots} open orders. Cancel one first with `/mmo market cancel`.", ephemeral=True
+                )
+                return
+
+            total_reserve = max_price * quantity
+            gold_row = conn.execute(
+                "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = 'gold'", (uid,)
+            ).fetchone()
+            gold = gold_row["quantity"] if gold_row else 0
+            if gold < total_reserve:
+                await interaction.response.send_message(
+                    f"You need {total_reserve:,}g to place this order but only have {gold:,}g.", ephemeral=True
+                )
+                return
+
+            # Reserve gold immediately
+            conn.execute(
+                "UPDATE inventory SET quantity = quantity - ? WHERE user_id = ? AND item_id = 'gold'",
+                (total_reserve, uid),
+            )
+
+            # Auto-match with existing sell orders (lowest price first)
+            remaining = quantity
+            filled_lines = []
+            sell_orders = conn.execute(
+                """SELECT * FROM market_listings
+                   WHERE order_type='sell' AND item_id=? AND price_each<=? AND active=1
+                   ORDER BY price_each ASC, listed_at ASC""",
+                (item, max_price),
+            ).fetchall()
+            for order in sell_orders:
+                if remaining == 0:
+                    break
+                t = min(remaining, order["quantity"])
+                sell_price = order["price_each"]
+                # Buyer pays sell price (the lower one); refund difference from reserved gold
+                _add_item(conn, order["seller_id"], "gold", sell_price * t)
+                _add_item(conn, uid, item, t)
+                refund = (max_price - sell_price) * t
+                if refund > 0:
+                    _add_item(conn, uid, "gold", refund)
+                new_qty = order["quantity"] - t
+                if new_qty == 0:
+                    conn.execute("UPDATE market_listings SET active=0, quantity=0 WHERE id=?", (order["id"],))
+                else:
+                    conn.execute("UPDATE market_listings SET quantity=? WHERE id=?", (new_qty, order["id"]))
+                filled_lines.append(
+                    f"Bought {t:,}× at {sell_price}g ea"
+                    + (f" (saved {refund:,}g)" if refund > 0 else "")
+                )
+                remaining -= t
+
+            if remaining > 0:
+                conn.execute(
+                    "INSERT INTO market_listings (seller_id, item_id, quantity, price_each, order_type) VALUES (?, ?, ?, ?, 'buy')",
+                    (uid, item, remaining, max_price),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        item_name = ITEMS[item].name
+        lines = []
+        if filled_lines:
+            lines += filled_lines
+        if remaining > 0:
+            reserved = remaining * max_price
+            lines.append(f"Buy order open: {remaining:,}× {item_name} at up to {max_price}g each ({reserved:,}g reserved).")
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    @market_buy.autocomplete("item")
+    async def market_buy_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=itm.name, value=itm.id)
+            for itm in ITEMS.values()
+            if itm.id not in MARKET_BLOCKLIST and current.lower() in itm.name.lower()
+        ][:25]
+
+    @market_group.command(name="listings", description="Browse active market buy and sell orders.")
     @app_commands.describe(item="Filter by item (optional)")
     async def market_listings(self, interaction: discord.Interaction, item: str | None = None):
         conn = get_db()
         try:
+            base_q = """SELECT ml.id, ml.item_id, ml.quantity, ml.price_each, ml.order_type,
+                               p.name AS placer_name
+                        FROM market_listings ml
+                        LEFT JOIN players p ON p.user_id = ml.seller_id
+                        WHERE ml.active = 1"""
             if item:
-                rows = conn.execute(
-                    """SELECT ml.id, ml.item_id, ml.quantity, ml.price_each, p.name AS seller_name
-                       FROM market_listings ml
-                       LEFT JOIN players p ON p.user_id = ml.seller_id
-                       WHERE ml.active = 1 AND ml.item_id = ?
-                       ORDER BY ml.price_each ASC LIMIT 25""",
-                    (item,),
-                ).fetchall()
+                rows = conn.execute(base_q + " AND ml.item_id = ? ORDER BY ml.order_type, ml.price_each ASC LIMIT 50", (item,)).fetchall()
             else:
-                rows = conn.execute(
-                    """SELECT ml.id, ml.item_id, ml.quantity, ml.price_each, p.name AS seller_name
-                       FROM market_listings ml
-                       LEFT JOIN players p ON p.user_id = ml.seller_id
-                       WHERE ml.active = 1
-                       ORDER BY ml.listed_at DESC LIMIT 25""",
-                ).fetchall()
+                rows = conn.execute(base_q + " ORDER BY ml.listed_at DESC LIMIT 50").fetchall()
         finally:
             conn.close()
 
-        title = "Market"
-        if item and item in ITEMS:
-            title = f"Market — {ITEMS[item].name}"
-
+        title = f"Market — {ITEMS[item].name}" if item and item in ITEMS else "Market"
         embed = discord.Embed(title=title, color=MMO_COLOR)
         if not rows:
-            embed.description = "No active listings."
-        else:
-            # Group by item category
-            by_cat: dict[str, list] = {}
-            for row in rows:
+            embed.description = "No active orders."
+            await interaction.response.send_message(embed=embed)
+            return
+
+        sell_rows = [r for r in rows if r["order_type"] == "sell"]
+        buy_rows  = [r for r in rows if r["order_type"] == "buy"]
+
+        def _order_lines(order_rows, order_type: str) -> str:
+            lines = []
+            for row in order_rows[:20]:
                 item_def = ITEMS.get(row["item_id"])
-                cat = item_def.category if item_def else "misc"
-                by_cat.setdefault(cat, []).append(row)
+                name = item_def.name if item_def else row["item_id"]
+                placer = row["placer_name"] or "?"
+                total = row["quantity"] * row["price_each"]
+                shop_ref = ""
+                if item_def and item_def.value > 1:
+                    shop_price = max(1, int(item_def.value * self.SHOP_RATE))
+                    shop_ref = f" _(store: {shop_price}g)_"
+                price_label = "ea" if order_type == "sell" else "max ea"
+                lines.append(
+                    f"`#{row['id']}` {name} — {row['quantity']:,}× · **{row['price_each']}g {price_label}**{shop_ref} · _{placer}_ ({total:,}g)"
+                )
+            return "\n".join(lines) if lines else "None"
 
-            sections = []
-            for cat in _MARKET_CATEGORY_ORDER:
-                cat_rows = by_cat.get(cat)
-                if not cat_rows:
-                    continue
-                emoji = _MARKET_CATEGORY_EMOJI[cat]
-                label = _MARKET_CATEGORY_LABEL[cat]
-                lines = [f"{emoji} **{label}**"]
-                for row in cat_rows:
-                    item_def = ITEMS.get(row["item_id"])
-                    name = item_def.name if item_def else row["item_id"]
-                    seller = row["seller_name"] or "?"
-                    total = row["quantity"] * row["price_each"]
-                    shop_ref = ""
-                    if item_def and item_def.value > 1:
-                        shop_price = max(1, int(item_def.value * self.SHOP_RATE))
-                        shop_ref = f" _(store: {shop_price}g)_"
-                    lines.append(
-                        f"`#{row['id']}` {name} — {row['quantity']}× · **{row['price_each']}g ea**{shop_ref} · _{seller}_ ({total}g total)"
-                    )
-                sections.append("\n".join(lines))
+        if sell_rows:
+            embed.add_field(name="🏷️ Sell Orders", value=_order_lines(sell_rows, "sell"), inline=False)
+        if buy_rows:
+            embed.add_field(name="🛒 Buy Orders", value=_order_lines(buy_rows, "buy"), inline=False)
 
-            embed.description = "\n\n".join(sections)
-            embed.set_footer(text=f"{len(rows)} listing{'s' if len(rows) != 1 else ''} · /mmo market buy <id> to purchase")
+        embed.set_footer(text=f"{len(sell_rows)} sell · {len(buy_rows)} buy · /mmo market sell or buy to place orders")
         await interaction.response.send_message(embed=embed)
 
     @market_listings.autocomplete("item")
@@ -3034,74 +3181,7 @@ class MMO(commands.GroupCog, name="mmo"):
             if current.lower() in itm.name.lower()
         ][:25]
 
-    @market_group.command(name="buy", description="Buy from a market listing.")
-    @app_commands.describe(listing_id="ID from /mmo market listings", quantity="How many (default: all)")
-    async def market_buy(self, interaction: discord.Interaction, listing_id: int, quantity: int | None = None):
-        uid = str(interaction.user.id)
-        conn = get_db()
-        try:
-            player = _get_player(conn, uid)
-            if not player:
-                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
-                return
-
-            listing = conn.execute(
-                "SELECT * FROM market_listings WHERE id = ? AND active = 1", (listing_id,)
-            ).fetchone()
-            if not listing:
-                await interaction.response.send_message("Listing not found or already sold.", ephemeral=True)
-                return
-            if listing["seller_id"] == uid:
-                await interaction.response.send_message("You can't buy your own listing.", ephemeral=True)
-                return
-
-            qty = quantity if quantity is not None else listing["quantity"]
-            if qty <= 0 or qty > listing["quantity"]:
-                await interaction.response.send_message(
-                    f"Invalid quantity. This listing has {listing['quantity']} available.", ephemeral=True
-                )
-                return
-
-            total_cost = qty * listing["price_each"]
-            gold_row = conn.execute(
-                "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = 'gold'", (uid,)
-            ).fetchone()
-            gold = gold_row["quantity"] if gold_row else 0
-            if gold < total_cost:
-                await interaction.response.send_message(
-                    f"You need {total_cost}g but only have {gold}g.", ephemeral=True
-                )
-                return
-
-            conn.execute(
-                "UPDATE inventory SET quantity = quantity - ? WHERE user_id = ? AND item_id = 'gold'",
-                (total_cost, uid),
-            )
-            conn.execute("""
-                INSERT INTO inventory (user_id, item_id, quantity) VALUES (?, 'gold', ?)
-                ON CONFLICT(user_id, item_id) DO UPDATE SET quantity = quantity + excluded.quantity
-            """, (listing["seller_id"], total_cost))
-            _add_item(conn, uid, listing["item_id"], qty)
-
-            remaining = listing["quantity"] - qty
-            if remaining == 0:
-                conn.execute(
-                    "UPDATE market_listings SET active = 0, quantity = 0 WHERE id = ?", (listing_id,)
-                )
-            else:
-                conn.execute(
-                    "UPDATE market_listings SET quantity = ? WHERE id = ?", (remaining, listing_id)
-                )
-            conn.commit()
-            item_name = ITEMS[listing["item_id"]].name if listing["item_id"] in ITEMS else listing["item_id"]
-        finally:
-            conn.close()
-
-        await interaction.response.send_message(
-            f"Bought **{qty}× {item_name}** for {total_cost}g.", ephemeral=True
-        )
-
-    @market_group.command(name="mine", description="View your active market listings.")
+    @market_group.command(name="mine", description="View your open market orders.")
     async def market_mine(self, interaction: discord.Interaction):
         uid = str(interaction.user.id)
         conn = get_db()
@@ -3117,51 +3197,67 @@ class MMO(commands.GroupCog, name="mmo"):
         finally:
             conn.close()
 
-        used = len(rows)
+        max_slots = 7 if player["faction_id"] == "dustroad" else MARKET_MAX_LISTINGS
         embed = discord.Embed(
-            title=f"Your Listings  ({used}/{MARKET_MAX_LISTINGS} slots)",
+            title=f"Your Orders  ({len(rows)}/{max_slots} slots)",
             color=MMO_COLOR,
         )
         if not rows:
-            embed.description = "You have no active listings."
+            embed.description = "You have no open orders."
         else:
-            lines = []
+            sell_lines, buy_lines = [], []
             for row in rows:
                 item_def = ITEMS.get(row["item_id"])
                 name = item_def.name if item_def else row["item_id"]
-                total = row["quantity"] * row["price_each"]
-                lines.append(
-                    f"`#{row['id']}` **{name}** — {row['quantity']}× · {row['price_each']}g ea · _{total}g total_"
-                )
-            embed.description = "\n".join(lines)
-            embed.set_footer(text="/mmo market delist <id> to cancel a listing")
+                order_type = row["order_type"] if "order_type" in row.keys() else "sell"
+                if order_type == "buy":
+                    reserved = row["quantity"] * row["price_each"]
+                    buy_lines.append(
+                        f"`#{row['id']}` **{name}** — want {row['quantity']:,}× · up to {row['price_each']}g ea · _{reserved:,}g reserved_"
+                    )
+                else:
+                    total = row["quantity"] * row["price_each"]
+                    sell_lines.append(
+                        f"`#{row['id']}` **{name}** — {row['quantity']:,}× · {row['price_each']}g ea · _{total:,}g total_"
+                    )
+            if sell_lines:
+                embed.add_field(name="🏷️ Selling", value="\n".join(sell_lines), inline=False)
+            if buy_lines:
+                embed.add_field(name="🛒 Buying", value="\n".join(buy_lines), inline=False)
+            embed.set_footer(text="/mmo market cancel <id> to withdraw an order")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @market_group.command(name="delist", description="Cancel one of your listings and return the items.")
-    @app_commands.describe(listing_id="Listing ID to cancel")
-    async def market_delist(self, interaction: discord.Interaction, listing_id: int):
+    @market_group.command(name="cancel", description="Cancel one of your orders and get your items/gold back.")
+    @app_commands.describe(order_id="Order ID from /mmo market mine")
+    async def market_cancel(self, interaction: discord.Interaction, order_id: int):
         uid = str(interaction.user.id)
         conn = get_db()
         try:
-            listing = conn.execute(
+            order = conn.execute(
                 "SELECT * FROM market_listings WHERE id = ? AND seller_id = ? AND active = 1",
-                (listing_id, uid),
+                (order_id, uid),
             ).fetchone()
-            if not listing:
-                await interaction.response.send_message("Listing not found or not yours.", ephemeral=True)
+            if not order:
+                await interaction.response.send_message("Order not found or not yours.", ephemeral=True)
                 return
 
-            _add_item(conn, uid, listing["item_id"], listing["quantity"])
-            conn.execute("UPDATE market_listings SET active = 0 WHERE id = ?", (listing_id,))
+            order_type = order["order_type"] if "order_type" in order.keys() else "sell"
+            item_name = ITEMS[order["item_id"]].name if order["item_id"] in ITEMS else order["item_id"]
+
+            if order_type == "buy":
+                refund = order["quantity"] * order["price_each"]
+                _add_item(conn, uid, "gold", refund)
+                msg = f"Cancelled buy order #{order_id}. {refund:,}g returned."
+            else:
+                _add_item(conn, uid, order["item_id"], order["quantity"])
+                msg = f"Cancelled sell order #{order_id}. {order['quantity']:,}× {item_name} returned to inventory."
+
+            conn.execute("UPDATE market_listings SET active = 0 WHERE id = ?", (order_id,))
             conn.commit()
-            item_name = ITEMS[listing["item_id"]].name if listing["item_id"] in ITEMS else listing["item_id"]
         finally:
             conn.close()
 
-        await interaction.response.send_message(
-            f"Cancelled listing #{listing_id}. {listing['quantity']}× {item_name} returned to inventory.",
-            ephemeral=True,
-        )
+        await interaction.response.send_message(msg, ephemeral=True)
 
     # ── /mmo shop ─────────────────────────────────────────────────────────────
     # Settlement store — buy items from players at 60% of base value.
@@ -3557,8 +3653,20 @@ class MMO(commands.GroupCog, name="mmo"):
                     "DELETE FROM quest_progress WHERE user_id = ? AND quest_id = ?",
                     (uid, quest),
                 )
+                xp_before = {
+                    skill: (conn.execute(
+                        "SELECT xp FROM player_skills WHERE user_id=? AND skill=?", (uid, skill)
+                    ).fetchone() or {"xp": 0})["xp"]
+                    for skill, _ in q.reward_xp
+                }
                 for skill, xp in q.reward_xp:
                     _add_xp(conn, uid, skill, xp)
+                xp_after = {
+                    skill: (conn.execute(
+                        "SELECT xp FROM player_skills WHERE user_id=? AND skill=?", (uid, skill)
+                    ).fetchone() or {"xp": 0})["xp"]
+                    for skill, _ in q.reward_xp
+                }
                 for item_id, qty in q.reward_items:
                     _add_item(conn, uid, item_id, qty)
                 if q.reward_gold:
@@ -3574,8 +3682,7 @@ class MMO(commands.GroupCog, name="mmo"):
                 if q.reward_gold:
                     reward_lines.append(f"+{q.reward_gold}g")
                 for skill, xp in q.reward_xp:
-                    skill_name = SKILLS[skill].display if skill in SKILLS else skill
-                    reward_lines.append(f"+{xp:,} {skill_name} XP")
+                    reward_lines.append(_fmt_xp(skill, xp_before[skill], xp_after[skill]))
                 for item_id, qty in q.reward_items:
                     item_name = ITEMS[item_id].name if item_id in ITEMS else item_id
                     reward_lines.append(f"+{qty} {item_name}")
@@ -3772,8 +3879,20 @@ class MMO(commands.GroupCog, name="mmo"):
                 "INSERT INTO achievement_completions (user_id, diary_id, tier, completed_at) VALUES (?, ?, ?, ?)",
                 (uid, diary, tier_obj.name, now),
             )
+            xp_before = {
+                skill: (conn.execute(
+                    "SELECT xp FROM player_skills WHERE user_id=? AND skill=?", (uid, skill)
+                ).fetchone() or {"xp": 0})["xp"]
+                for skill, _ in tier_obj.reward_xp
+            }
             for skill, xp in tier_obj.reward_xp:
                 _add_xp(conn, uid, skill, xp)
+            xp_after = {
+                skill: (conn.execute(
+                    "SELECT xp FROM player_skills WHERE user_id=? AND skill=?", (uid, skill)
+                ).fetchone() or {"xp": 0})["xp"]
+                for skill, _ in tier_obj.reward_xp
+            }
             if tier_obj.reward_gold:
                 _add_item(conn, uid, "gold", tier_obj.reward_gold)
             for item_id, qty in tier_obj.reward_items:
@@ -3791,8 +3910,7 @@ class MMO(commands.GroupCog, name="mmo"):
         if tier_obj.reward_gold:
             reward_lines.append(f"+{tier_obj.reward_gold}g")
         for skill, xp in tier_obj.reward_xp:
-            skill_name = SKILLS[skill].display if skill in SKILLS else skill
-            reward_lines.append(f"+{xp:,} {skill_name} XP")
+            reward_lines.append(_fmt_xp(skill, xp_before[skill], xp_after[skill]))
         for item_id, qty in tier_obj.reward_items:
             item_name = ITEMS[item_id].name if item_id in ITEMS else item_id
             reward_lines.append(f"+{qty} {item_name}")

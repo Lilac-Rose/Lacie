@@ -236,5 +236,10 @@ def init_db():
         except Exception:
             pass
 
+    try:
+        conn.execute("ALTER TABLE market_listings ADD COLUMN order_type TEXT NOT NULL DEFAULT 'sell'")
+    except Exception:
+        pass
+
     conn.commit()
     conn.close()

@@ -10,11 +10,11 @@ from dataclasses import dataclass
 # OSRS XP formula. Each level requires progressively more XP.
 # Level 1 = 0 XP, Level 99 = 13,034,431 XP.
 _XP_TABLE: list[int] = [0]
-for _lvl in range(1, 99):
+for _lvl in range(1, 120):
     _points = int(_lvl + 300 * (2 ** (_lvl / 7)))
     _XP_TABLE.append(int(_XP_TABLE[-1] + _points / 4))
 
-LEVEL_CAP = 99
+LEVEL_CAP = 120
 OFFLINE_CAP_HOURS = 12  # Max hours of offline progress that will accumulate
 
 
