@@ -22,7 +22,7 @@ from discord.ext import commands, tasks
 
 from utils.logger import get_logger
 from .database import get_db, init_db
-from .skills import SKILLS, SKILL_NAMES, STARTING_XP, OFFLINE_CAP_HOURS, COMBAT_SKILLS, ENDURANCE_XP_RATIO, level_from_xp, xp_for_level, xp_to_next_level, LEVEL_CAP
+from .skills import SKILLS, SKILL_NAMES, STARTING_XP, OFFLINE_CAP_HOURS, COMBAT_SKILLS, ENDURANCE_XP_RATIO, GUARD_PASSIVE_RATIO, level_from_xp, xp_for_level, xp_to_next_level, LEVEL_CAP
 from .items import ITEMS
 from .activities import ACTIVITIES, BY_SKILL, Enemy
 from .factions import FACTIONS, get_xp_rate
@@ -259,12 +259,38 @@ def _fmt_xp(skill: str, xp_before: int, xp_after: int) -> str:
     return line
 
 
+OFFENSIVE_COMBAT_SKILLS = {"swordplay", "marksmanship", "spellcraft"}
+
+
+def _get_combat_weapon_skill(conn, uid: str) -> str | None:
+    """Return the combat skill trained by the player's equipped weapon, or None."""
+    row = conn.execute(
+        "SELECT item_id FROM equipment WHERE user_id = ? AND slot = 'weapon'", (uid,)
+    ).fetchone()
+    if not row:
+        return None
+    item = ITEMS.get(row["item_id"])
+    if not item or not item.equip_stats:
+        return None
+    stats = item.equip_stats
+    if getattr(stats, "ranged_bonus", 0):
+        return "marksmanship"
+    if getattr(stats, "magic_bonus", 0):
+        return "spellcraft"
+    if getattr(stats, "attack_bonus", 0) or getattr(stats, "strength_bonus", 0):
+        return "swordplay"
+    return None
+
+
 def _calculate_rewards(act_row, faction_id: str | None = None, conn=None) -> tuple[int, dict[str, int], dict[str, int], float]:
     """
     Return (xp_gained, loot_dict, consumed_dict, effective_hours).
     Progress is capped at OFFLINE_CAP_HOURS. If the activity consumes materials,
     output is further capped by what's available in inventory.
+    For combat areas, the trained skill is determined by the equipped weapon.
     """
+    if act_row["action"] not in ACTIVITIES:
+        return 0, {}, {}, 0.0
     act = ACTIVITIES[act_row["action"]]
     started = datetime.fromisoformat(act_row["started_at"]).replace(tzinfo=timezone.utc)
     hours = min((utcnow() - started).total_seconds() / 3600, OFFLINE_CAP_HOURS)
@@ -272,10 +298,30 @@ def _calculate_rewards(act_row, faction_id: str | None = None, conn=None) -> tup
     if hours <= 0:
         return 0, {}, {}, 0.0
 
-    # Cap hours by available materials for processing activities
-    if act.consumes and conn is not None:
-        uid = act_row["user_id"]
-        for item_id, qty_per_hour in act.consumes:
+    uid = act_row["user_id"]
+
+    # Determine effective skill: combat areas use equipped weapon slot
+    if act.combat_area and conn:
+        effective_skill = _get_combat_weapon_skill(conn, uid) or act.skill
+    else:
+        effective_skill = act.skill
+
+    # Choose which per-weapon consumables apply
+    if act.combat_area and conn:
+        weapon_skill = _get_combat_weapon_skill(conn, uid)
+        if weapon_skill == "marksmanship":
+            weapon_consumes = act.consumes_ranged
+        elif weapon_skill == "spellcraft":
+            weapon_consumes = act.consumes_magic
+        else:
+            weapon_consumes = ()
+        base_consumes = act.consumes + weapon_consumes
+    else:
+        base_consumes = act.consumes
+
+    # Cap hours by available materials
+    if base_consumes and conn is not None:
+        for item_id, qty_per_hour in base_consumes:
             inv = conn.execute(
                 "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?", (uid, item_id)
             ).fetchone()
@@ -286,8 +332,8 @@ def _calculate_rewards(act_row, faction_id: str | None = None, conn=None) -> tup
     if hours <= 0:
         return 0, {}, {}, 0.0
 
-    rate = get_xp_rate(faction_id, act_row["skill"])
-    building_xp = get_building_xp_bonus(conn, faction_id, act_row["skill"]) if conn else 0.0
+    rate = get_xp_rate(faction_id, effective_skill)
+    building_xp = get_building_xp_bonus(conn, faction_id, effective_skill) if conn else 0.0
     xp = int(act.xp_per_hour * hours * rate * (1.0 + building_xp))
 
     loot: dict[str, int] = {}
@@ -297,20 +343,20 @@ def _calculate_rewards(act_row, faction_id: str | None = None, conn=None) -> tup
             loot[drop.item_id] = loot.get(drop.item_id, 0) + qty
 
     # Thornwall perk: combat activities drop 15% more gold
-    if faction_id == "thornwall" and act_row["skill"] in COMBAT_SKILLS and "gold" in loot:
+    if faction_id == "thornwall" and effective_skill in COMBAT_SKILLS and "gold" in loot:
         loot["gold"] = int(loot["gold"] * 1.15)
 
     # Arena building bonus: extra gold from combat
-    if conn and faction_id and act_row["skill"] in COMBAT_SKILLS and "gold" in loot:
+    if conn and faction_id and effective_skill in COMBAT_SKILLS and "gold" in loot:
         gold_bonus = get_building_gold_bonus(conn, faction_id)
         if gold_bonus > 0:
             loot["gold"] = int(loot["gold"] * (1.0 + gold_bonus))
 
     consumed: dict[str, int] = {}
-    for item_id, qty_per_hour in act.consumes:
+    for item_id, qty_per_hour in base_consumes:
         qty = int(hours * qty_per_hour)
         if qty > 0:
-            consumed[item_id] = qty
+            consumed[item_id] = consumed.get(item_id, 0) + qty
 
     return xp, loot, consumed, hours
 
@@ -766,13 +812,13 @@ _GUIDE_TOPICS: list[dict] = [
         "emoji": "⚔️",
         "title": "Combat Skills",
         "body": (
-            "Combat activities run idle, dropping gold and bones.\n\n"
-            "⚔️ **Swordplay** — melee. Marsh Slimes (lv 1) → Greater Fiends (lv 70).\n"
-            "🛡️ **Guard** — defensive melee. Guard Drills (lv 1) → Deep Sentinel (lv 70).\n"
-            "🏹 **Marksmanship** — ranged, consumes arrows. Archery Range (lv 1) → Sky Archer (lv 70).\n"
+            "Combat areas run idle, dropping gold and bones. **Your equipped weapon determines which skill you train.**\n\n"
+            "⚔️ **Swordplay** — equip a sword. Marsh Slimes (lv 1) → Greater Fiends (lv 70).\n"
+            "🏹 **Marksmanship** — equip a bow. Same areas; consumes arrows each hour.\n"
             "  Arrows are crafted via Carpentry or looted from combat.\n"
-            "🔮 **Spellcraft** — magic, consumes runes. Cantrip Study (lv 1) → Arcane Surge (lv 75).\n"
-            "  Runes are produced by Lore or found in activities.\n"
+            "🔮 **Spellcraft** — equip a staff. Same areas; consumes runes each hour.\n"
+            "  Runes are produced by Lore or found in activities. Cantrip Study is non-combat spellcraft training.\n"
+            "🛡️ **Guard** — trains passively at 25% rate alongside any combat skill. No dedicated area.\n\n"
             "🙏 **Devotion** — pray at shrines by consuming bones. Settlement Shrine (lv 1) → High Altar (lv 50).\n\n"
             "**🍖 Food** — mid and high-tier combat areas consume food (cooked fish or healing potions).\n"
             "Without food, XP and loot are reduced. If completely unfed, you may be knocked out early.\n\n"
@@ -1266,11 +1312,13 @@ class MMO(commands.Cog):
             return
 
         act = ACTIVITIES[action]
-        if act.skill != skill:
+        # Combat areas accept any combat skill; non-combat must match
+        if not act.combat_area and act.skill != skill:
             await interaction.response.send_message(f"`{action}` doesn't train {skill}.", ephemeral=True)
             return
 
         conn = get_db()
+        effective_skill = skill
         try:
             player = _get_player(conn, uid)
             if not player:
@@ -1278,10 +1326,22 @@ class MMO(commands.Cog):
                 return
 
             skills = _get_skills(conn, uid)
-            current_level = level_from_xp(skills.get(skill, 0))
+
+            if act.combat_area:
+                effective_skill = _get_combat_weapon_skill(conn, uid) or ""
+                if not effective_skill:
+                    await interaction.response.send_message(
+                        "You need a weapon equipped to train in a combat area. Use `/equip` to gear up first.",
+                        ephemeral=True,
+                    )
+                    return
+            else:
+                effective_skill = skill
+
+            current_level = level_from_xp(skills.get(effective_skill, 0))
             if current_level < act.level_req:
                 await interaction.response.send_message(
-                    f"You need level **{act.level_req}** {SKILLS[skill].display} to do that (you have {current_level}).",
+                    f"You need level **{act.level_req}** {SKILLS[effective_skill].display} to do that (you have {current_level}).",
                     ephemeral=True,
                 )
                 return
@@ -1289,7 +1349,7 @@ class MMO(commands.Cog):
             # Collect any pending progress before switching
             existing = _get_activity(conn, uid)
             prev_summary: str | None = None
-            if existing:
+            if existing and existing["action"] in ACTIVITIES:
                 xp, loot, consumed, hours = _calculate_rewards(existing, player["faction_id"], conn=conn)
                 if xp > 0 or loot:
                     prev_act = ACTIVITIES.get(existing["action"])
@@ -1327,7 +1387,7 @@ class MMO(commands.Cog):
                     started_at = excluded.started_at,
                     ends_at = excluded.ends_at,
                     collected = 0
-            """, (uid, skill, action, now, cap))
+            """, (uid, effective_skill, action, now, cap))
             conn.commit()
         finally:
             conn.close()
@@ -1337,17 +1397,27 @@ class MMO(commands.Cog):
             description=act.description,
             color=MMO_COLOR,
         )
-        embed.add_field(name="Skill", value=SKILLS[skill].display, inline=True)
+        embed.add_field(name="Skill", value=SKILLS[effective_skill].display, inline=True)
         embed.add_field(name="XP/hr", value=f"{act.xp_per_hour:,.0f}", inline=True)
         embed.add_field(name="Cap", value=f"{OFFLINE_CAP_HOURS}h", inline=True)
 
         loot_lines = []
-        for drop in act.loot_table:
-            item = ITEMS.get(drop.item_id)
-            name = item.name if item else drop.item_id
-            loot_lines.append(f"{name}: {drop.min_qty}–{drop.max_qty}/hr")
+        for d in act.loot_table:
+            item = ITEMS.get(d.item_id)
+            name = item.name if item else d.item_id
+            loot_lines.append(f"{name}: {d.min_qty}–{d.max_qty}/hr")
         if loot_lines:
             embed.add_field(name="Loot", value="\n".join(loot_lines), inline=False)
+
+        # Show ammo/rune consumption for combat areas
+        if act.combat_area:
+            if effective_skill == "marksmanship" and act.consumes_ranged:
+                cons_lines = [f"{ITEMS[iid].name if iid in ITEMS else iid}: {qty}/hr" for iid, qty in act.consumes_ranged]
+                embed.add_field(name="Ammo", value="\n".join(cons_lines), inline=False)
+            elif effective_skill == "spellcraft" and act.consumes_magic:
+                cons_lines = [f"{ITEMS[iid].name if iid in ITEMS else iid}: {qty}/hr" for iid, qty in act.consumes_magic]
+                embed.add_field(name="Runes", value="\n".join(cons_lines), inline=False)
+            embed.set_footer(text="Guard trains passively alongside combat.")
 
         if prev_summary:
             embed.add_field(name="Collected from previous", value=prev_summary, inline=False)
@@ -1360,7 +1430,8 @@ class MMO(commands.Cog):
             return [
                 app_commands.Choice(name=s.display, value=s.name)
                 for s in SKILLS.values()
-                if current.lower() in s.display.lower() and s.name in BY_SKILL
+                if current.lower() in s.display.lower()
+                and (s.name in BY_SKILL or s.name in COMBAT_SKILLS)
             ][:25]
         except Exception:
             logger.exception("Error in train skill autocomplete")
@@ -1370,7 +1441,11 @@ class MMO(commands.Cog):
     async def train_action_autocomplete(self, interaction: discord.Interaction, current: str):
         try:
             skill_val = interaction.namespace.skill
-            source = BY_SKILL.get(skill_val, list(ACTIVITIES.values()))
+            if skill_val in COMBAT_SKILLS:
+                # All combat skills share the unified combat areas
+                source = [a for a in ACTIVITIES.values() if a.combat_area]
+            else:
+                source = BY_SKILL.get(skill_val, list(ACTIVITIES.values()))
             return [
                 app_commands.Choice(name=a.name, value=a.id)
                 for a in source
@@ -1396,6 +1471,15 @@ class MMO(commands.Cog):
             act_row = _get_activity(conn, uid)
             if not act_row:
                 await interaction.response.send_message("You're not doing anything. Use `/train` to start.", ephemeral=True)
+                return
+
+            if act_row["action"] not in ACTIVITIES:
+                conn.execute("DELETE FROM activity WHERE user_id = ?", (uid,))
+                conn.commit()
+                await interaction.response.send_message(
+                    "Your previous activity is no longer available after a game update. Use `/train` to start a new one.",
+                    ephemeral=True,
+                )
                 return
 
             skills_before = _get_skills(conn, uid)
@@ -1587,8 +1671,9 @@ class MMO(commands.Cog):
         finally:
             conn.close()
 
-        act = ACTIVITIES[act_row["action"]]
-        msg = f"Stopped **{act.name}**."
+        act = ACTIVITIES.get(act_row["action"])
+        act_name = act.name if act else act_row["action"]
+        msg = f"Stopped **{act_name}**."
         if hours > 0:
             msg += f" Collected {_time_str(hours)} of progress."
         await interaction.response.send_message(msg)
@@ -2443,6 +2528,35 @@ class MMO(commands.Cog):
                 inline=False,
             )
 
+        # For combat skills that share combat areas, show appropriate activities/notes
+        if skill == "guard":
+            embed.add_field(
+                name="Training",
+                value="Guard trains passively at 25% rate alongside any combat skill (Swordplay, Marksmanship, Spellcraft).",
+                inline=False,
+            )
+            activities = []  # suppress normal display
+        elif skill in ("marksmanship", "spellcraft"):
+            weapon = "a bow" if skill == "marksmanship" else "a staff"
+            cons_field = "consumes_ranged" if skill == "marksmanship" else "consumes_magic"
+            combat_areas = [a for a in ACTIVITIES.values() if a.combat_area]
+            act_lines = [f"*Equip {weapon} to train {sk.display} at any combat area:*"]
+            for a in sorted(combat_areas, key=lambda x: x.level_req):
+                cons = getattr(a, cons_field, ())
+                cons_str = ", ".join(f"{q}× {ITEMS[i].name if i in ITEMS else i}" for i, q in cons)
+                line = f"**Lv {a.level_req}** — {a.name} · **{a.xp_per_hour:,.0f} XP/hr**"
+                if cons_str:
+                    line += f"\n  ↳ Needs: {cons_str}/hr"
+                act_lines.append(line)
+            full = "\n".join(act_lines)
+            if len(full) <= 1024:
+                embed.add_field(name="Training Activities", value=full, inline=False)
+            else:
+                mid = len(act_lines) // 2
+                embed.add_field(name="Training Activities", value="\n".join(act_lines[:mid]), inline=False)
+                embed.add_field(name="\u200b", value="\n".join(act_lines[mid:]), inline=False)
+            activities = []  # suppress normal display
+
         if activities:
             act_lines = []
             for a in activities:
@@ -2452,6 +2566,8 @@ class MMO(commands.Cog):
                         f"{q}× {ITEMS[i].name if i in ITEMS else i}" for i, q in a.consumes
                     )
                     line += f"\n  ↳ Needs: {cons}/hr"
+                if a.combat_area:
+                    line += " · ⚔️ equip weapon to choose skill"
                 if a.hp_per_hour > 0:
                     line += f" · 🍖 {a.hp_per_hour} HP/hr"
                 if a.loot_table:
@@ -4409,6 +4525,8 @@ def _apply_rewards(conn, user_id: str, skill: str, xp: int, loot: dict[str, int]
         _add_xp(conn, user_id, skill, xp)
         if skill in COMBAT_SKILLS:
             _add_xp(conn, user_id, "endurance", int(xp * ENDURANCE_XP_RATIO))
+        if skill in OFFENSIVE_COMBAT_SKILLS:
+            _add_xp(conn, user_id, "guard", int(xp * GUARD_PASSIVE_RATIO))
     for item_id, qty in loot.items():
         _add_item(conn, user_id, item_id, qty)
     if consumed:

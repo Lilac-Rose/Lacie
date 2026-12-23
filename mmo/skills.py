@@ -82,6 +82,7 @@ SKILL_NAMES = set(SKILLS.keys())
 COMBAT_SKILLS = {"swordplay", "marksmanship", "spellcraft", "guard"}
 # Endurance XP is awarded at this ratio whenever a combat skill earns XP
 ENDURANCE_XP_RATIO = 4 / 3
+GUARD_PASSIVE_RATIO = 0.25  # guard XP gained passively alongside offensive combat
 
 # Starting XP — endurance begins at level 10 like OSRS hitpoints
 STARTING_XP: dict[str, int] = {
