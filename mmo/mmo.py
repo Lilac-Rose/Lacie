@@ -31,6 +31,12 @@ from .sprites import portrait_sprite, attach_thumbnail
 from .flavor import get_flavor
 from .recipes import RECIPES, BY_SKILL as RECIPES_BY_SKILL
 from .quests import QUESTS, TIERS, TIER_EMOJI, TIER_COLOR
+from .buildings import (
+    BUILDINGS, LEVEL_THRESHOLDS, MAX_LEVEL, progress_bar, points_to_level,
+    get_building_xp_bonus, get_building_gold_bonus,
+    get_building_shop_bonus, get_building_slot_bonus,
+    process_donation,
+)
 from .achievements import DIARIES
 
 logger = get_logger(__name__)
@@ -281,7 +287,8 @@ def _calculate_rewards(act_row, faction_id: str | None = None, conn=None) -> tup
         return 0, {}, {}, 0.0
 
     rate = get_xp_rate(faction_id, act_row["skill"])
-    xp = int(act.xp_per_hour * hours * rate)
+    building_xp = get_building_xp_bonus(conn, faction_id, act_row["skill"]) if conn else 0.0
+    xp = int(act.xp_per_hour * hours * rate * (1.0 + building_xp))
 
     loot: dict[str, int] = {}
     for drop in act.loot_table:
@@ -292,6 +299,12 @@ def _calculate_rewards(act_row, faction_id: str | None = None, conn=None) -> tup
     # Thornwall perk: combat activities drop 15% more gold
     if faction_id == "thornwall" and act_row["skill"] in COMBAT_SKILLS and "gold" in loot:
         loot["gold"] = int(loot["gold"] * 1.15)
+
+    # Arena building bonus: extra gold from combat
+    if conn and faction_id and act_row["skill"] in COMBAT_SKILLS and "gold" in loot:
+        gold_bonus = get_building_gold_bonus(conn, faction_id)
+        if gold_bonus > 0:
+            loot["gold"] = int(loot["gold"] * (1.0 + gold_bonus))
 
     consumed: dict[str, int] = {}
     for item_id, qty_per_hour in act.consumes:
@@ -805,8 +818,8 @@ _GUIDE_TOPICS: list[dict] = [
             "`/market sell <item> <qty> <price>` — list an item.\n"
             "`/market mine` — view your listings.\n"
             "`/market delist <id>` — cancel and get items back.\n"
-            "Each player has **6 listing slots** (7 for Dustroad members). Gold cannot be listed.\n\n"
-            "**NPC store** — last resort, pays 60% of base value (70% for Ashveil members).\n"
+            "Each player has **6 listing slots** (7 for Dustroad members, +more from the Trading Post building). Gold cannot be listed.\n\n"
+            "**NPC store** — last resort, pays 60% of base value (70% for Ashveil members, +more from the Market building).\n"
             "`/shop sell <item> <qty>` — sell directly to the settlement.\n"
             "`/shop prices` — browse store prices.\n\n"
             "**Item lookup**\n"
@@ -3060,7 +3073,7 @@ class MMO(commands.Cog):
                 await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
                 return
 
-            max_slots = 7 if player["faction_id"] == "dustroad" else MARKET_MAX_LISTINGS
+            max_slots = (7 if player["faction_id"] == "dustroad" else MARKET_MAX_LISTINGS) + get_building_slot_bonus(conn, player["faction_id"])
             active_count = conn.execute(
                 "SELECT COUNT(*) AS n FROM market_listings WHERE seller_id = ? AND active = 1", (uid,)
             ).fetchone()["n"]
@@ -3180,7 +3193,7 @@ class MMO(commands.Cog):
                 await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
                 return
 
-            max_slots = 7 if player["faction_id"] == "dustroad" else MARKET_MAX_LISTINGS
+            max_slots = (7 if player["faction_id"] == "dustroad" else MARKET_MAX_LISTINGS) + get_building_slot_bonus(conn, player["faction_id"])
             active_count = conn.execute(
                 "SELECT COUNT(*) AS n FROM market_listings WHERE seller_id = ? AND active = 1", (uid,)
             ).fetchone()["n"]
@@ -3344,10 +3357,9 @@ class MMO(commands.Cog):
                 "SELECT * FROM market_listings WHERE seller_id = ? AND active = 1 ORDER BY listed_at DESC",
                 (uid,),
             ).fetchall()
+            max_slots = (7 if player["faction_id"] == "dustroad" else MARKET_MAX_LISTINGS) + get_building_slot_bonus(conn, player["faction_id"])
         finally:
             conn.close()
-
-        max_slots = 7 if player["faction_id"] == "dustroad" else MARKET_MAX_LISTINGS
         embed = discord.Embed(
             title=f"Your Orders  ({len(rows)}/{max_slots} slots)",
             color=MMO_COLOR,
@@ -3445,8 +3457,9 @@ class MMO(commands.Cog):
                 await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
                 return
 
-            # Ashveil perk: 70% shop rate instead of 60%
-            shop_rate = 0.70 if player["faction_id"] == "ashveil" else self.SHOP_RATE
+            # Ashveil perk: 70% shop rate instead of 60%; Market building adds on top
+            base = 0.70 if player["faction_id"] == "ashveil" else self.SHOP_RATE
+            shop_rate = base + get_building_shop_bonus(conn, player["faction_id"])
             price_each = max(1, int(item_def.value * shop_rate))
 
             inv_row = conn.execute(
@@ -4217,6 +4230,176 @@ class MMO(commands.Cog):
         embed.set_footer(text="Rewards have been added to inventories.")
         await channel.send(embed=embed)
         logger.info(f"Resolved event {event_row['id']}: {event_row['type']} ({count} participants)")
+
+    # ── Town buildings ─────────────────────────────────────────────────────────
+
+    town_group = MMOGroup(name="town", description="Faction town buildings.")
+
+    @town_group.command(name="view", description="View all town buildings and their donation progress.")
+    async def town_view(self, interaction: discord.Interaction):
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                "SELECT id, name, level, controlling_faction, progress FROM town_buildings ORDER BY id"
+            ).fetchall()
+        finally:
+            conn.close()
+
+        embed = discord.Embed(
+            title="⚒️ Town Buildings",
+            description="Factions compete to control buildings by donating resources. The controlling faction earns the building's bonus.",
+            color=MMO_COLOR,
+        )
+        for row in rows:
+            bdef = BUILDINGS.get(row["id"])
+            if not bdef:
+                continue
+            level = row["level"]
+            ctrl_id = row["controlling_faction"]
+            ctrl = FACTIONS.get(ctrl_id)
+            ctrl_str = f"{ctrl.emoji} {ctrl.name}" if ctrl else "Neutral"
+            pts = row["progress"]
+            bar = progress_bar(pts, level)
+            if level < MAX_LEVEL:
+                next_thresh = LEVEL_THRESHOLDS[level]
+                needed = next_thresh - pts
+                prog_str = f"{bar}\n{pts:,} / {next_thresh:,} pts · {needed:,} to level {level + 1}"
+            else:
+                prog_str = f"{bar}\n{pts:,} pts · MAX"
+
+            # Determine bonus text for current level
+            bonus_lines = []
+            if bdef.xp_skills and level > 0:
+                pct = int(bdef.xp_per_level * level * 100)
+                skills_str = " & ".join(s.title() for s in sorted(bdef.xp_skills))
+                bonus_lines.append(f"+{pct}% {skills_str} XP")
+            if bdef.gold_per_level > 0 and level > 0:
+                pct = int(bdef.gold_per_level * level * 100)
+                bonus_lines.append(f"+{pct}% combat gold")
+            if bdef.shop_rate_per_level > 0 and level > 0:
+                pct = int(bdef.shop_rate_per_level * level * 100)
+                bonus_lines.append(f"+{pct}% NPC shop rate")
+            if bdef.slots_per_level > 0 and level > 0:
+                bonus_lines.append(f"+{bdef.slots_per_level * level} market slots")
+
+            bonus_str = "\n".join(bonus_lines) if bonus_lines else "No bonus yet — donate to level it up!"
+            embed.add_field(
+                name=f"{bdef.emoji} {bdef.name}  · Lv {level}  · {ctrl_str}",
+                value=f"{prog_str}\n*{bonus_str}*",
+                inline=False,
+            )
+
+        embed.set_footer(text="Use /town donate to contribute resources.")
+        await interaction.response.send_message(embed=embed)
+
+    @town_group.command(name="donate", description="Donate items to a town building to earn faction points.")
+    @app_commands.describe(
+        building="Which building to donate to",
+        item="Item to donate",
+        quantity="How many to donate",
+    )
+    async def town_donate(self, interaction: discord.Interaction, building: str, item: str, quantity: int):
+        if quantity <= 0:
+            await interaction.response.send_message("Quantity must be positive.", ephemeral=True)
+            return
+
+        bdef = BUILDINGS.get(building)
+        if not bdef:
+            await interaction.response.send_message("Unknown building.", ephemeral=True)
+            return
+
+        if item not in bdef.accepts:
+            names = ", ".join(ITEMS[i].name for i in bdef.accepts if i in ITEMS)
+            await interaction.response.send_message(
+                f"**{bdef.name}** doesn't accept that item. Accepted: {names}.", ephemeral=True
+            )
+            return
+
+        uid = str(interaction.user.id)
+        conn = get_db()
+        try:
+            player = _get_player(conn, uid)
+            if not player:
+                await interaction.response.send_message("You don't have a character yet.", ephemeral=True)
+                return
+            if not player["faction_id"]:
+                await interaction.response.send_message(
+                    "You need to join a faction before donating to buildings. Use `/faction join`.", ephemeral=True
+                )
+                return
+
+            inv_row = conn.execute(
+                "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ?", (uid, item)
+            ).fetchone()
+            have = inv_row["quantity"] if inv_row else 0
+            if have < quantity:
+                item_def = ITEMS.get(item)
+                name = item_def.name if item_def else item
+                await interaction.response.send_message(
+                    f"You only have {have:,}× {name}.", ephemeral=True
+                )
+                return
+
+            # Deduct items
+            conn.execute(
+                "UPDATE inventory SET quantity = quantity - ? WHERE user_id = ? AND item_id = ?",
+                (quantity, uid, item),
+            )
+
+            pts_added, old_level, new_level, new_ctrl = process_donation(
+                conn, uid, player["faction_id"], building, item, quantity
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        item_def = ITEMS.get(item)
+        item_name = item_def.name if item_def else item
+        faction = FACTIONS.get(player["faction_id"])
+        faction_str = f"{faction.emoji} {faction.name}" if faction else player["faction_id"]
+        new_ctrl_faction = FACTIONS.get(new_ctrl)
+        ctrl_str = f"{new_ctrl_faction.emoji} {new_ctrl_faction.name}" if new_ctrl_faction else "Neutral"
+
+        embed = discord.Embed(
+            title=f"{bdef.emoji} Donated to {bdef.name}",
+            color=faction.color if faction else MMO_COLOR,
+        )
+        embed.add_field(name="Donated", value=f"{quantity:,}× {item_name}", inline=True)
+        embed.add_field(name="Points earned", value=f"+{pts_added:,}", inline=True)
+        embed.add_field(name="Faction", value=faction_str, inline=True)
+
+        if new_level != old_level:
+            embed.add_field(
+                name="🎉 Building levelled up!",
+                value=f"{bdef.name} is now **Level {new_level}**!",
+                inline=False,
+            )
+
+        embed.add_field(name="Now controlled by", value=ctrl_str, inline=True)
+        embed.set_footer(text=f"Use /town view to see all buildings.")
+        await interaction.response.send_message(embed=embed)
+
+    @town_donate.autocomplete("building")
+    async def _town_donate_building_ac(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=b.name, value=b.id)
+            for b in BUILDINGS.values()
+            if current.lower() in b.name.lower() or current.lower() in b.id
+        ][:25]
+
+    @town_donate.autocomplete("item")
+    async def _town_donate_item_ac(self, interaction: discord.Interaction, current: str):
+        building_val = interaction.namespace.building or ""
+        bdef = BUILDINGS.get(building_val)
+        candidates = bdef.accepts if bdef else {i: 1 for b in BUILDINGS.values() for i in b.accepts}
+        return [
+            app_commands.Choice(
+                name=f"{ITEMS[i].name} ({pts} pts ea)" if i in ITEMS else i,
+                value=i,
+            )
+            for i, pts in candidates.items()
+            if not current or current.lower() in (ITEMS[i].name.lower() if i in ITEMS else i)
+        ][:25]
 
 
 # ── Reward application (shared between train and collect) ─────────────────────

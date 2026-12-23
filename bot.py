@@ -71,7 +71,7 @@ async def load_cogs(folder: str):
     already registered so hot-reloading works without a full restart.
     """
     non_cog_files = {"add_xp.py", "database.py", "utils.py", "__init__.py", "groups.py", "loader.py", "constants.py", "odds.py",
-                     "activities.py", "achievements.py", "factions.py", "flavor.py", "items.py", "origins.py", "quests.py", "skills.py", "sprites.py", "recipes.py"}
+                     "activities.py", "achievements.py", "buildings.py", "factions.py", "flavor.py", "items.py", "origins.py", "quests.py", "skills.py", "sprites.py", "recipes.py"}
     disabled_cogs = set()
     for file in glob.glob(f"{folder}/*.py"):
         filename = os.path.basename(file)

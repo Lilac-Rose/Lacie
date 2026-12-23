@@ -246,5 +246,24 @@ def init_db():
     except Exception:
         pass
 
+    try:
+        conn.execute("ALTER TABLE town_buildings ADD COLUMN progress INTEGER NOT NULL DEFAULT 0")
+    except Exception:
+        pass
+
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS building_donations (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                building_id TEXT NOT NULL REFERENCES town_buildings(id),
+                user_id     TEXT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+                faction_id  TEXT NOT NULL,
+                points      INTEGER NOT NULL,
+                donated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+    except Exception:
+        pass
+
     conn.commit()
     conn.close()
