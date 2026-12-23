@@ -2860,7 +2860,7 @@ class MMO(commands.Cog):
     # ── admin (staff) ─────────────────────────────────────────────────────────
 
     admin_group = app_commands.Group(
-        name="admin",
+        name="mmoadmin",
         description="Veilwatch administration commands.",
     )
     admin_group.default_member_permissions = discord.Permissions(manage_guild=True)
